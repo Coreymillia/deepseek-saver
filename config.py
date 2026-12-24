@@ -22,6 +22,7 @@ STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "stat
 LOG_PATH = STATE_DIR / "daemon.log"
 TYPING_STATS_PATH = STATE_DIR / "typing_stats.json"
 DEEPSEEK_CHAT_SESSIONS_PATH = STATE_DIR / "deepseek_chat_sessions.json"
+DEEPSEEK_CHAT_STATS_PATH = STATE_DIR / "deepseek_chat_stats.json"
 
 AUTOSTART_PATH = (
     Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))

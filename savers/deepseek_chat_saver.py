@@ -8,11 +8,12 @@ Only Esc exits (or closes the sessions overlay).
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 
 import pygame
 
@@ -22,7 +23,7 @@ from deepseek_chat import (
     GreetingResult,
     get_persona,
     request_greeting,
-    send_chat_request,
+    stream_chat_request,
 )
 
 ACCENT = (0, 191, 255)
@@ -37,6 +38,7 @@ ASSIST_BORDER = (56, 76, 118)
 ERROR_BG = (64, 24, 34)
 ERROR_BORDER = (162, 62, 84)
 ERROR_TEXT = (255, 186, 196)
+GOLD = (255, 214, 110)
 
 
 class DeepSeekChat:
@@ -45,6 +47,8 @@ class DeepSeekChat:
     interactive = True
     show_cursor = True
     MAX_INPUT_LEN = 300
+    MIN_WPM_CHARS = 10
+    PAUSE_SECONDS = 2.0
 
     def __init__(self, width: int, height: int) -> None:
         self.width = width
@@ -62,6 +66,11 @@ class DeepSeekChat:
         self._result = None
         self._lock = threading.Lock()
         self._request_seq = 0
+        self._stream_buffer = ""
+        self._stream_msg: dict | None = None
+        self._stream_text = ""
+        self._stream_session_msg: dict | None = None
+        self._last_stream_save = 0.0
         self.busy = False
         self.state = "unconfigured" if not self.api_key else "chat"
 
@@ -82,6 +91,7 @@ class DeepSeekChat:
         self.button_font = self._font(max(10, int(self.unit * 0.027)), bold=True)
         self.title_font = self._font(max(17, int(self.unit * 0.055)), bold=True)
         self.hint_big_font = self._font(max(10, int(self.unit * 0.029)), bold=False)
+        self.stat_font = self._font(max(11, int(self.unit * 0.030)), bold=True)
 
         self.line_h = int(
             (self.msg_font.get_linesize() if self.msg_font else 20) * 1.18
@@ -92,7 +102,10 @@ class DeepSeekChat:
         self.header_top = top
         header_h = self.header_font.get_height() if self.header_font else 24
         self.header_h = header_h
-        line_y = top + header_h + max(6, int(8 * self.scale))
+        self.chip_gap = max(6, int(8 * self.scale))
+        self.chip_h = max(22, int(self.unit * 0.052))
+        self.chips_top = top + header_h + self.chip_gap
+        line_y = self.chips_top + self.chip_h + max(6, int(8 * self.scale))
         self.header_bottom = line_y + max(8, int(10 * self.scale))
 
         button_h = max(24, min(36, header_h + 4))
@@ -130,7 +143,20 @@ class DeepSeekChat:
 
         self.messages: list[dict] = []
         self.input_text = ""
-        self.scroll_up = 0  # pixels scrolled up from the latest message
+        self.scroll_offset = 0.0  # viewport top in chat-content pixels
+        self._scroll_anchor_msg: dict | None = None
+        self._anchor_screen_y = 0.0
+        self._min_scroll_max = 0.0
+
+        # Typing WPM tracking for chat messages (separate from Typing Test).
+        self.daily_best = 0.0
+        self.all_time_best = 0.0
+        self.all_time_date = ""
+        self._today = date.today().isoformat()
+        self._typing_elapsed = 0.0
+        self._typing_last_ts: float | None = None
+        self._typing_active = False
+        self._load_stats()
 
         self.overlay_open = False
         self.session_list_scroll = 0
@@ -159,6 +185,7 @@ class DeepSeekChat:
                 and msg.get("content")
             ):
                 self._add_message(msg["role"], msg["content"], persist=False)
+        self.scroll_offset = float(self._max_scroll())
 
         if self.api_key and not self.messages:
             self._start_request(
@@ -167,6 +194,121 @@ class DeepSeekChat:
                     self.api_key, self.persona, thinking=self.thinking
                 ),
             )
+
+    # --- typing stats ---
+    @staticmethod
+    def _as_float(value) -> float:
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if result != result or result < 0:
+            return 0.0
+        return result
+
+    def _load_stats(self) -> None:
+        try:
+            raw = json.loads(
+                appconfig.DEEPSEEK_CHAT_STATS_PATH.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict):
+            return
+        daily = raw.get("daily")
+        if isinstance(daily, dict) and daily.get("date") == self._today:
+            self.daily_best = self._as_float(daily.get("wpm"))
+        all_time = raw.get("all_time")
+        if isinstance(all_time, dict):
+            self.all_time_best = self._as_float(all_time.get("wpm"))
+            all_time_date = all_time.get("date")
+            if isinstance(all_time_date, str):
+                self.all_time_date = all_time_date
+
+    def _save_stats(self) -> None:
+        payload = {
+            "daily": {
+                "date": self._today,
+                "wpm": round(self.daily_best, 2),
+            },
+            "all_time": {
+                "wpm": round(self.all_time_best, 2),
+                "date": self.all_time_date,
+            },
+        }
+        try:
+            appconfig.ensure_state_dir()
+            tmp = appconfig.DEEPSEEK_CHAT_STATS_PATH.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(appconfig.DEEPSEEK_CHAT_STATS_PATH)
+        except OSError:
+            pass
+
+    def _refresh_day(self) -> None:
+        today = date.today().isoformat()
+        if today != self._today:
+            self._today = today
+            self.daily_best = 0.0
+
+    def _reset_typing_timer(self) -> None:
+        self._typing_elapsed = 0.0
+        self._typing_last_ts = None
+        self._typing_active = False
+
+    def _record_typing_activity(self, now: float) -> None:
+        if self._typing_last_ts is None:
+            self._typing_elapsed = 0.0
+            self._typing_last_ts = now
+            self._typing_active = True
+            return
+        delta = now - self._typing_last_ts
+        if delta > 0.0:
+            # Stop counting time once the user has been idle for 2 seconds.
+            self._typing_elapsed += min(delta, self.PAUSE_SECONDS)
+        self._typing_last_ts = now
+        self._typing_active = True
+
+    def _live_wpm(self) -> float | None:
+        if not self._typing_active or self._typing_last_ts is None:
+            return None
+        chars = len(self.input_text.strip())
+        if chars < 1:
+            return None
+        elapsed = self._typing_elapsed
+        gap = time.monotonic() - self._typing_last_ts
+        if gap > 0.0:
+            elapsed += min(gap, self.PAUSE_SECONDS)
+        if elapsed <= 0.05:
+            return None
+        return (chars / 5.0) / (elapsed / 60.0)
+
+    def _compute_message_wpm(self, text: str, now: float) -> float | None:
+        if not self._typing_active or self._typing_last_ts is None:
+            return None
+        if len(text) < self.MIN_WPM_CHARS:
+            return None
+        elapsed = self._typing_elapsed
+        gap = now - self._typing_last_ts
+        if gap > 0.0:
+            elapsed += min(gap, self.PAUSE_SECONDS)
+        if elapsed <= 0.05:
+            return None
+        return (len(text) / 5.0) / (elapsed / 60.0)
+
+    def _record_wpm(self, wpm: float | None) -> None:
+        if wpm is None:
+            return
+        self._refresh_day()
+        changed = False
+        if wpm > self.daily_best:
+            self.daily_best = wpm
+            changed = True
+        if wpm > self.all_time_best:
+            self.all_time_best = wpm
+            self.all_time_date = self._today
+            changed = True
+        if changed:
+            self._save_stats()
 
     # --- setup / request ---
     def _build_background(self) -> pygame.Surface:
@@ -236,7 +378,7 @@ class DeepSeekChat:
             msg.get("content", ""), self.msg_font, self.max_bubble_text_w
         ) or [""]
 
-    def _add_message(self, role: str, content: str, persist: bool = True) -> None:
+    def _add_message(self, role: str, content: str, persist: bool = True) -> dict:
         msg = {"role": role, "content": content}
         self._layout_message(msg)
         self.messages.append(msg)
@@ -246,11 +388,46 @@ class DeepSeekChat:
             )
             self.session["updated"] = time.time()
             chat_sessions.save_store(self.store)
+        return msg
+
+    def _reset_stream_state(self) -> None:
+        with self._lock:
+            self._stream_buffer = ""
+        self._stream_msg = None
+        self._stream_text = ""
+        self._stream_session_msg = None
+        self._last_stream_save = 0.0
+
+    def _persist_stream_partial(self, text: str) -> None:
+        content = text.strip()
+        if not content or self.session is None:
+            return
+        if self._stream_session_msg is not None:
+            self._stream_session_msg["content"] = content
+        else:
+            msg = {"role": "assistant", "content": content}
+            self.session.setdefault("messages", []).append(msg)
+            self._stream_session_msg = msg
+        self.session["updated"] = time.time()
+        chat_sessions.save_store(self.store)
+
+    def _flush_stream_partial(self) -> None:
+        with self._lock:
+            buffered = self._stream_buffer
+        text = (buffered or self._stream_text).strip()
+        if text:
+            self._persist_stream_partial(text)
 
     def _cancel_pending(self) -> None:
+        self._flush_stream_partial()
         with self._lock:
             self._request_seq += 1
             self._result = None
+            self._stream_buffer = ""
+        self._stream_msg = None
+        self._stream_text = ""
+        self._stream_session_msg = None
+        self._last_stream_save = 0.0
         self.busy = False
 
     def _start_request(self, kind: str, fn) -> None:
@@ -258,6 +435,11 @@ class DeepSeekChat:
             self._request_seq += 1
             seq = self._request_seq
             self._result = None
+            self._stream_buffer = ""
+        self._stream_msg = None
+        self._stream_text = ""
+        self._stream_session_msg = None
+        self._last_stream_save = 0.0
         self.busy = True
 
         def run() -> None:
@@ -271,6 +453,95 @@ class DeepSeekChat:
 
         threading.Thread(target=run, daemon=True).start()
 
+    def _on_stream_delta(self, seq: int, chunk: str) -> None:
+        if not chunk:
+            return
+        with self._lock:
+            if seq == self._request_seq:
+                self._stream_buffer += chunk
+
+    def _is_cancelled(self, seq: int) -> bool:
+        with self._lock:
+            return seq != self._request_seq
+
+    def _start_stream_request(self, history: list[dict]) -> None:
+        with self._lock:
+            self._request_seq += 1
+            seq = self._request_seq
+            self._result = None
+            self._stream_buffer = ""
+        self._stream_msg = None
+        self._stream_text = ""
+        self._stream_session_msg = None
+        self._last_stream_save = 0.0
+        self.busy = True
+
+        def run() -> None:
+            try:
+                result = stream_chat_request(
+                    self.api_key,
+                    self.persona,
+                    history,
+                    on_delta=lambda chunk: self._on_stream_delta(seq, chunk),
+                    thinking=self.thinking,
+                    cancel_check=lambda: self._is_cancelled(seq),
+                )
+            except Exception as exc:  # noqa: BLE001 - network errors vary
+                result = GreetingResult(False, f"DeepSeek request failed: {exc}")
+            with self._lock:
+                if seq == self._request_seq:
+                    self._result = (seq, "chat_stream", result)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _apply_stream_buffer(self, buffer: str) -> None:
+        self._stream_text = buffer
+        if self._stream_msg is None:
+            if not buffer:
+                return
+            msg = {"role": "assistant", "content": buffer, "_streaming": True}
+            self._layout_message(msg)
+            self.messages.append(msg)
+            self._stream_msg = msg
+        else:
+            self._stream_msg["content"] = buffer
+            self._layout_message(self._stream_msg)
+        now = time.monotonic()
+        if buffer.strip() and now - self._last_stream_save >= 0.5:
+            self._persist_stream_partial(buffer)
+            self._last_stream_save = now
+
+    def _finish_stream(self, result: GreetingResult) -> None:
+        result_text = (result.reply or "").strip()
+        streamed = self._stream_text.strip()
+        final_text = result_text or streamed
+        if result.ok and final_text:
+            if self._stream_msg is None:
+                self._add_message("assistant", final_text)
+            else:
+                self._stream_msg["content"] = final_text
+                self._stream_msg.pop("_streaming", None)
+                self._layout_message(self._stream_msg)
+                self._persist_stream_partial(final_text)
+        else:
+            message = result.message or "DeepSeek response did not contain reply text"
+            if streamed:
+                if self._stream_msg is not None:
+                    self._stream_msg["content"] = streamed
+                    self._stream_msg.pop("_streaming", None)
+                    self._layout_message(self._stream_msg)
+                else:
+                    self._add_message("assistant", streamed, persist=False)
+                self._persist_stream_partial(streamed)
+            elif self._stream_msg is not None:
+                try:
+                    self.messages.remove(self._stream_msg)
+                except ValueError:
+                    pass
+            self._add_message("error", message)
+            print(f"DeepSeek Chat: {message}", file=sys.stderr)
+        self._reset_stream_state()
+
     def _new_session(self) -> None:
         self._cancel_pending()
         self.overlay_open = False
@@ -279,7 +550,8 @@ class DeepSeekChat:
         )
         self.messages = []
         self.input_text = ""
-        self.scroll_up = 0
+        self._reset_typing_timer()
+        self._reset_scroll(False)
         if self.api_key:
             self._start_request(
                 "greeting",
@@ -307,7 +579,8 @@ class DeepSeekChat:
             ):
                 self._add_message(msg["role"], msg["content"], persist=False)
         self.input_text = ""
-        self.scroll_up = 0
+        self._reset_typing_timer()
+        self._reset_scroll(True)
         if self.api_key and not self.messages:
             self._start_request(
                 "greeting",
@@ -320,20 +593,19 @@ class DeepSeekChat:
         text = self.input_text.strip()
         if not text or self.busy or self.state == "unconfigured":
             return
+        now = time.monotonic()
+        wpm = self._compute_message_wpm(text, now)
+        self._reset_typing_timer()
         self.input_text = ""
-        self.scroll_up = 0
-        self._add_message("user", text)
+        user_msg = self._add_message("user", text)
+        self._anchor_to_message_top(user_msg)
+        self._record_wpm(wpm)
         history = [
             {"role": m["role"], "content": m["content"]}
             for m in self.messages
             if m["role"] in ("user", "assistant")
         ]
-        self._start_request(
-            "chat",
-            lambda: send_chat_request(
-                self.api_key, self.persona, history, thinking=self.thinking
-            ),
-        )
+        self._start_stream_request(history)
 
     # --- scrolling ---
     def _view_height(self) -> int:
@@ -342,19 +614,80 @@ class DeepSeekChat:
     def _arrow_step(self) -> int:
         return max(30, int(self.line_h * 2))
 
-    def _max_scroll(self) -> int:
-        blocks = self._build_blocks()
+    def _content_height(self, blocks: list[dict] | None = None) -> int:
+        if blocks is None:
+            blocks = self._build_blocks()
         if not blocks:
             return 0
-        total_h = sum(b[1] for b in blocks) + self.bubble_gap * (len(blocks) - 1)
-        return max(0, total_h - self._view_height())
+        return sum(b["h"] for b in blocks) + self.bubble_gap * (len(blocks) - 1)
+
+    def _max_scroll(self) -> int:
+        blocks = self._build_blocks()
+        return max(0, self._content_height(blocks) - self._view_height())
+
+    def _message_y(self, blocks: list[dict], msg: dict) -> float | None:
+        y = 0.0
+        for block in blocks:
+            if block["msg"] is msg:
+                return y
+            y += block["h"] + self.bubble_gap
+        return None
+
+    def _resolve_scroll_offset(self, blocks: list[dict] | None = None) -> float:
+        if blocks is None:
+            blocks = self._build_blocks()
+        if self._scroll_anchor_msg is not None:
+            anchor_y = self._message_y(blocks, self._scroll_anchor_msg)
+            if anchor_y is not None:
+                return max(0.0, anchor_y - self._anchor_screen_y)
+        return self.scroll_offset
+
+    def _scroll_limit(self, blocks: list[dict]) -> float:
+        normal = float(max(0, self._content_height(blocks) - self._view_height()))
+        return max(normal, float(self._min_scroll_max))
+
+    def _anchor_to_message_top(self, msg: dict) -> None:
+        blocks = self._build_blocks()
+        anchor_y = self._message_y(blocks, msg)
+        self._scroll_anchor_msg = msg
+        self._anchor_screen_y = 0.0
+        if anchor_y is None:
+            self.scroll_offset = float(self._max_scroll())
+            self._min_scroll_max = self.scroll_offset
+            return
+        self.scroll_offset = max(0.0, anchor_y)
+        self._min_scroll_max = max(0.0, anchor_y)
+
+    def _reset_scroll(self, to_bottom: bool = False) -> None:
+        self._scroll_anchor_msg = None
+        self._anchor_screen_y = 0.0
+        self._min_scroll_max = 0.0
+        self.scroll_offset = float(self._max_scroll()) if to_bottom else 0.0
 
     def _scroll_by(self, delta: int) -> None:
         """Scroll the chat view by delta pixels (positive scrolls up)."""
         if self.state == "unconfigured":
             return
-        limit = self._max_scroll()
-        self.scroll_up = max(0, min(limit, self.scroll_up + int(delta)))
+        blocks = self._build_blocks()
+        current = self._resolve_scroll_offset(blocks)
+        self._scroll_anchor_msg = None
+        self._anchor_screen_y = 0.0
+        limit = self._scroll_limit(blocks)
+        self.scroll_offset = max(0.0, min(limit, current - float(delta)))
+
+    def _scroll_to_top(self) -> None:
+        self._scroll_anchor_msg = None
+        self._anchor_screen_y = 0.0
+        self.scroll_offset = 0.0
+
+    def _scroll_to_bottom(self) -> None:
+        blocks = self._build_blocks()
+        self._scroll_anchor_msg = None
+        self._anchor_screen_y = 0.0
+        self._min_scroll_max = 0.0
+        self.scroll_offset = float(
+            max(0, self._content_height(blocks) - self._view_height())
+        )
 
     # --- sessions overlay ---
     def _open_sessions(self) -> None:
@@ -428,13 +761,18 @@ class DeepSeekChat:
                 self._scroll_by(-int(self._view_height() * 0.85))
                 return False
             if event.key == pygame.K_HOME:
-                self._scroll_by(self._max_scroll())
+                self._scroll_to_top()
                 return False
             if event.key == pygame.K_END:
-                self.scroll_up = 0
+                self._scroll_to_bottom()
                 return False
             if event.key == pygame.K_BACKSPACE:
-                self.input_text = self.input_text[:-1]
+                if self.input_text:
+                    self.input_text = self.input_text[:-1]
+                    if self.input_text:
+                        self._record_typing_activity(time.monotonic())
+                    else:
+                        self._reset_typing_timer()
             elif event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
                 self._submit()
             elif event.unicode:
@@ -445,6 +783,7 @@ class DeepSeekChat:
                     and len(self.input_text) < self.MAX_INPUT_LEN
                 ):
                     self.input_text += ch
+                    self._record_typing_activity(time.monotonic())
             return False
 
         if event.type == getattr(pygame, "MOUSEWHEEL", -1):
@@ -466,17 +805,24 @@ class DeepSeekChat:
 
     def update(self) -> None:
         self.time = time.monotonic() - self._started
+        self._refresh_day()
         if self.state == "unconfigured":
             return
         with self._lock:
+            buffer = self._stream_buffer
             item = self._result
             self._result = None
+        if buffer != self._stream_text:
+            self._apply_stream_buffer(buffer)
         if item is None:
             return
-        seq, _kind, result = item
+        seq, kind, result = item
         if seq != self._request_seq:
             return
         self.busy = False
+        if kind == "chat_stream":
+            self._finish_stream(result)
+            return
         if result.ok and result.reply.strip():
             self._add_message("assistant", result.reply.strip())
         else:
@@ -546,6 +892,45 @@ class DeepSeekChat:
             rendered = self.button_font.render(label, True, fg)
             surface.blit(rendered, rendered.get_rect(center=rect.center))
 
+    def _draw_stat_chip(
+        self, surface, x: int, y: int, h: int, label: str, value: str, value_color
+    ) -> int:
+        pad = max(6, int(9 * self.scale))
+        gap = max(4, int(7 * self.scale))
+        label_surf = (
+            self.hint_font.render(label, True, DIM) if self.hint_font else None
+        )
+        value_surf = (
+            self.stat_font.render(value, True, value_color) if self.stat_font else None
+        )
+        label_w = label_surf.get_width() if label_surf else 0
+        value_w = value_surf.get_width() if value_surf else 0
+        w = pad * 2 + label_w + gap + value_w
+        rect = pygame.Rect(int(x), int(y), int(w), int(h))
+        radius = max(5, int(8 * self.scale))
+        pygame.draw.rect(surface, (14, 22, 44), rect, border_radius=radius)
+        pygame.draw.rect(
+            surface,
+            (40, 56, 92),
+            rect,
+            max(1, int(1 * self.scale)),
+            border_radius=radius,
+        )
+        if label_surf is not None:
+            surface.blit(
+                label_surf,
+                (rect.x + pad, rect.centery - label_surf.get_height() // 2),
+            )
+        if value_surf is not None:
+            surface.blit(
+                value_surf,
+                (
+                    rect.x + pad + label_w + gap,
+                    rect.centery - value_surf.get_height() // 2,
+                ),
+            )
+        return rect.right
+
     def _draw_header(self, surface) -> None:
         name = self.persona["name"].upper()
         if self.header_font is not None:
@@ -553,19 +938,57 @@ class DeepSeekChat:
             surface.blit(rendered, (self.margin_x, self.header_top))
         self._draw_header_button(surface, self.new_rect, "NEW", accent=True)
         self._draw_header_button(surface, self.sessions_rect, "SESSIONS")
-        if self.hint_font is not None and self.header_font is not None:
+
+        x = self.margin_x
+        daily_text = (
+            f"{self.daily_best:.0f} WPM" if self.daily_best > 0 else "-- WPM"
+        )
+        x = self._draw_stat_chip(
+            surface,
+            x,
+            self.chips_top,
+            self.chip_h,
+            "TODAY BEST",
+            daily_text,
+            GOLD if self.daily_best > 0 else DIM,
+        )
+        x += self.chip_gap
+        all_time_text = (
+            f"{self.all_time_best:.0f} WPM"
+            if self.all_time_best > 0
+            else "-- WPM"
+        )
+        x = self._draw_stat_chip(
+            surface,
+            x,
+            self.chips_top,
+            self.chip_h,
+            "ALL-TIME BEST",
+            all_time_text,
+            GOLD if self.all_time_best > 0 else DIM,
+        )
+        x += self.chip_gap
+        live = self._live_wpm()
+        live_text = f"{live:.0f} WPM" if live is not None else "-- WPM"
+        x = self._draw_stat_chip(
+            surface,
+            x,
+            self.chips_top,
+            self.chip_h,
+            "LIVE",
+            live_text,
+            ACCENT if live is not None else DIM,
+        )
+
+        if self.hint_font is not None:
             hint = "↑/↓ or wheel: scroll   Enter: send   Esc: exit"
             rendered = self.hint_font.render(hint, True, DIM)
-            name_w = self.header_font.size(name)[0]
-            hint_x = (
-                self.sessions_rect.x
-                - max(10, int(14 * self.scale))
-                - rendered.get_width()
-            )
-            if hint_x > self.margin_x + name_w + 12:
-                y = self.header_top + (self.header_h - rendered.get_height()) // 2
+            hint_x = self.width - self.margin_x - rendered.get_width()
+            if hint_x > x + max(8, int(12 * self.scale)):
+                y = self.chips_top + (self.chip_h - rendered.get_height()) // 2
                 surface.blit(rendered, (hint_x, y))
-        line_y = self.header_top + self.header_h + max(6, int(8 * self.scale))
+
+        line_y = self.chips_top + self.chip_h + max(6, int(8 * self.scale))
         pygame.draw.rect(
             surface,
             LINE,
@@ -587,15 +1010,37 @@ class DeepSeekChat:
         bubble_w = min(max_bubble_w, text_w) + self.pad_x * 2
         bubble_h = len(lines) * self.line_h + self.pad_y * 2
         role = msg.get("role", "assistant")
+        if msg.get("_streaming"):
+            role = "streaming"
         return bubble_w, bubble_h, lines, role
 
-    def _build_blocks(self) -> list[tuple[int, int, list[str], str]]:
-        blocks = [self._message_block(m) for m in self.messages]
-        if self.busy:
+    def _build_blocks(self) -> list[dict]:
+        blocks: list[dict] = []
+        for msg in self.messages:
+            bubble_w, bubble_h, lines, role = self._message_block(msg)
+            blocks.append(
+                {
+                    "msg": msg,
+                    "w": bubble_w,
+                    "h": bubble_h,
+                    "lines": lines,
+                    "role": role,
+                }
+            )
+        if self.busy and self._stream_msg is None:
             dots = "." * ((int(self.time * 2.2) % 3) + 1)
             typing = {"role": "typing", "content": dots}
             self._layout_message(typing)
-            blocks.append(self._message_block(typing))
+            bubble_w, bubble_h, lines, role = self._message_block(typing)
+            blocks.append(
+                {
+                    "msg": typing,
+                    "w": bubble_w,
+                    "h": bubble_h,
+                    "lines": lines,
+                    "role": role,
+                }
+            )
         return blocks
 
     def _draw_chat(self, surface) -> None:
@@ -604,17 +1049,19 @@ class DeepSeekChat:
         if not blocks:
             return
 
-        gap = self.bubble_gap
-        total_h = sum(b[1] for b in blocks) + gap * (len(blocks) - 1)
-        max_offset = max(0, total_h - view_h)
-        self.scroll_up = max(0, min(max_offset, self.scroll_up))
-        offset = max_offset - self.scroll_up
+        total_h = self._content_height(blocks)
+        normal_max = max(0, total_h - view_h)
+        offset = self._resolve_scroll_offset(blocks)
         y = self.chat_top - offset
 
         chat_rect = pygame.Rect(0, self.chat_top, self.width, view_h)
         previous_clip = surface.get_clip()
         surface.set_clip(chat_rect)
-        for bubble_w, bubble_h, lines, role in blocks:
+        for block in blocks:
+            bubble_w = block["w"]
+            bubble_h = block["h"]
+            lines = block["lines"]
+            role = block["role"]
             if y + bubble_h >= self.chat_top and y <= self.chat_bottom:
                 if role == "user":
                     bg, border, fg = USER_BG, USER_BORDER, TEXT
@@ -647,9 +1094,36 @@ class DeepSeekChat:
                                 rendered, (rect.x + self.pad_x, text_y)
                             )
                         text_y += self.line_h
-            y += bubble_h + gap
+                    if (
+                        role == "streaming"
+                        and lines
+                        and int(self.time * 2) % 2 == 0
+                    ):
+                        last_line = lines[-1]
+                        cursor_x = (
+                            rect.x
+                            + self.pad_x
+                            + self.msg_font.size(last_line)[0]
+                            + 2
+                        )
+                        cursor_y = (
+                            rect.y
+                            + self.pad_y
+                            + (len(lines) - 1) * self.line_h
+                        )
+                        pygame.draw.rect(
+                            surface,
+                            ACCENT,
+                            pygame.Rect(
+                                cursor_x,
+                                cursor_y + 2,
+                                max(2, int(2 * self.scale)),
+                                max(4, self.msg_font.get_height() - 4),
+                            ),
+                        )
+            y += bubble_h + self.bubble_gap
 
-        if max_offset > 0:
+        if normal_max > 0:
             track_w = max(4, int(5 * self.scale))
             track_x = self.width - self.margin_x + max(4, int(8 * self.scale))
             track_rect = pygame.Rect(track_x, self.chat_top, track_w, view_h)
@@ -657,7 +1131,9 @@ class DeepSeekChat:
             thumb_h = max(24, int(view_h * view_h / total_h))
             thumb_h = min(view_h, thumb_h)
             travel = max(1, view_h - thumb_h)
-            thumb_y = self.chat_top + int((offset / max_offset) * travel)
+            denom = max(float(normal_max), float(self._min_scroll_max))
+            ratio = min(1.0, max(0.0, offset / denom)) if denom > 0 else 1.0
+            thumb_y = self.chat_top + int(ratio * travel)
             thumb_rect = pygame.Rect(track_x, thumb_y, track_w, thumb_h)
             pygame.draw.rect(surface, ACCENT, thumb_rect, border_radius=track_w // 2)
         surface.set_clip(previous_clip)

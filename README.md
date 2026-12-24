@@ -141,13 +141,28 @@ Select `deepseek_chat` (or preview it) for an interactive text-only chat with
 the selected DeepSeek persona. It opens with a short in-persona greeting, then
 shows a typing field at the bottom. Type a message and press **Enter** (or click
 **SEND**) to send; replies appear as chat bubbles and the conversation history
-is sent with each turn. Scroll back through the conversation with the mouse
-wheel, **Up/Down** arrows, **PageUp/PageDown**, **Home**, or **End**. Only
-**Esc** exits; mouse clicks and other keys stay inside the chat.
+is sent with each turn. Replies stream in token-by-token as DeepSeek generates
+them. When you press **Enter**, the viewport positions your newly submitted
+message at the top of the chat area so the start of the reply appears directly
+below it; the message itself acts as a scroll anchor while the response grows
+downward, and the view never jumps to the bottom automatically as tokens arrive
+or when generation finishes. Scroll freely with the mouse wheel, **Up/Down**
+arrows, **PageUp/PageDown**, **Home**, or **End**; once you scroll, your position
+stays put while new text is appended below. Only **Esc** exits; mouse clicks and
+other keys stay inside the chat. If a reply is interrupted mid-stream, the
+partial text received so far is kept in the session.
 
 DeepSeek Chat uses the same API key, persona, and reasoning settings as DeepSeek
 Greeter (`system-screensaver settings`). If no API key is configured, it shows
 the same sad-face configuration prompt.
+
+A typing-speed meter in the header shows **TODAY BEST**, **ALL-TIME BEST**, and
+live **LIVE** WPM for messages typed in the chat. WPM is measured from the first
+keystroke to send (`chars / 5 / active minutes`), with the timer stopping after
+2 seconds of idle time; only messages of at least 10 characters count. Chat WPM
+records are tracked separately from the Typing Speed Test in
+`~/.local/state/system-screensaver/deepseek_chat_stats.json`; the daily best
+resets automatically on a new calendar day while the all-time best is kept.
 
 Chat sessions are saved automatically to
 `~/.local/state/system-screensaver/deepseek_chat_sessions.json` (up to 25 recent

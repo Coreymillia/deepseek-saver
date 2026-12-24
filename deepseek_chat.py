@@ -212,6 +212,45 @@ def _extract_error_message(raw: bytes) -> str:
     return ""
 
 
+def _prepare_messages(history: list[dict]) -> list[dict]:
+    messages = []
+    for turn in history:
+        if not isinstance(turn, dict):
+            continue
+        role = turn.get("role")
+        content = turn.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content:
+            messages.append({"role": role, "content": content})
+    return messages
+
+
+def _build_request_body(
+    persona: dict,
+    messages: list[dict],
+    thinking: str,
+    model: str,
+    max_tokens: int,
+    stream: bool = False,
+) -> dict:
+    body: dict = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": persona.get("prompt", "")},
+            *messages,
+        ],
+        "max_tokens": int(max_tokens),
+    }
+    if stream:
+        body["stream"] = True
+    mode = (thinking or "off").strip().lower()
+    if mode in ("", "off", "disabled"):
+        body["thinking"] = {"type": "disabled"}
+    else:
+        body["thinking"] = {"type": "enabled"}
+        body["reasoning_effort"] = mode if mode in ("low", "high", "max") else "low"
+    return body
+
+
 def _chat_completion(
     api_key: str,
     persona: dict,
@@ -226,20 +265,7 @@ def _chat_completion(
     if not key:
         return GreetingResult(False, "DeepSeek API key is not configured.")
 
-    body: dict = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": persona.get("prompt", "")},
-            *messages,
-        ],
-        "max_tokens": int(max_tokens),
-    }
-    mode = (thinking or "off").strip().lower()
-    if mode in ("", "off", "disabled"):
-        body["thinking"] = {"type": "disabled"}
-    else:
-        body["thinking"] = {"type": "enabled"}
-        body["reasoning_effort"] = mode if mode in ("low", "high", "max") else "low"
+    body = _build_request_body(persona, messages, thinking, model, max_tokens)
 
     request = urllib.request.Request(
         DEEPSEEK_ENDPOINT,
@@ -325,14 +351,7 @@ def send_chat_request(
     max_tokens: int = DEEPSEEK_CHAT_MAX_TOKENS,
 ) -> GreetingResult:
     """Send a multi-turn chat history to DeepSeek in the given persona."""
-    messages = []
-    for turn in history:
-        if not isinstance(turn, dict):
-            continue
-        role = turn.get("role")
-        content = turn.get("content")
-        if role in ("user", "assistant") and isinstance(content, str) and content:
-            messages.append({"role": role, "content": content})
+    messages = _prepare_messages(history)
     if not messages:
         return GreetingResult(False, "Chat message is empty.")
     return _chat_completion(
@@ -344,3 +363,124 @@ def send_chat_request(
         model=model,
         max_tokens=max_tokens,
     )
+
+
+def stream_chat_request(
+    api_key: str,
+    persona: dict,
+    history: list[dict],
+    on_delta=None,
+    thinking: str = "off",
+    timeout: float = DEEPSEEK_DEFAULT_TIMEOUT,
+    model: str = DEEPSEEK_MODEL,
+    max_tokens: int = DEEPSEEK_CHAT_MAX_TOKENS,
+    cancel_check=None,
+) -> GreetingResult:
+    """Send a multi-turn chat history and stream reply text deltas."""
+    key = (api_key or "").strip()
+    if not key:
+        return GreetingResult(False, "DeepSeek API key is not configured.")
+    messages = _prepare_messages(history)
+    if not messages:
+        return GreetingResult(False, "Chat message is empty.")
+
+    body = _build_request_body(
+        persona, messages, thinking, model, max_tokens, stream=True
+    )
+    request = urllib.request.Request(
+        DEEPSEEK_ENDPOINT,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Authorization": f"Bearer {key}",
+            "User-Agent": "SystemScreensavers/1.0",
+        },
+        method="POST",
+    )
+
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read()
+        except Exception:
+            raw = b""
+        detail = _extract_error_message(raw)
+        message = f"DeepSeek returned HTTP {exc.code}"
+        if detail:
+            message += f": {detail}"
+        return GreetingResult(False, message)
+    except urllib.error.URLError as exc:
+        return GreetingResult(False, f"DeepSeek request failed: {exc.reason}")
+    except Exception as exc:  # noqa: BLE001 - network errors vary
+        return GreetingResult(False, f"DeepSeek request failed: {exc}")
+
+    reply_parts: list[str] = []
+    error_message = ""
+    try:
+        with response:
+            while True:
+                if cancel_check is not None:
+                    try:
+                        if cancel_check():
+                            partial = "".join(reply_parts)
+                            return GreetingResult(
+                                False, "DeepSeek request cancelled.", partial
+                            )
+                    except Exception:
+                        pass
+                raw_line = response.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line or line.startswith(":") or not line.startswith("data:"):
+                    continue
+                payload_text = line[5:].strip()
+                if payload_text == "[DONE]":
+                    break
+                try:
+                    payload = json.loads(payload_text)
+                except (ValueError, json.JSONDecodeError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                error = payload.get("error")
+                if isinstance(error, dict):
+                    detail = error.get("message")
+                    if isinstance(detail, str) and detail:
+                        error_message = detail
+                    else:
+                        error_message = "DeepSeek stream returned an error."
+                    break
+                choices = payload.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    continue
+                first = choices[0]
+                if not isinstance(first, dict):
+                    continue
+                delta = first.get("delta")
+                if not isinstance(delta, dict):
+                    continue
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    reply_parts.append(content)
+                    if on_delta is not None:
+                        try:
+                            on_delta(content)
+                        except Exception:
+                            pass
+    except Exception as exc:  # noqa: BLE001 - read errors vary
+        partial = "".join(reply_parts)
+        if error_message:
+            return GreetingResult(False, error_message, partial)
+        return GreetingResult(
+            False, f"DeepSeek stream interrupted: {exc}", partial
+        )
+
+    reply = "".join(reply_parts)
+    if error_message:
+        return GreetingResult(False, error_message, reply)
+    if not reply.strip():
+        return GreetingResult(False, "DeepSeek response did not contain reply text")
+    return GreetingResult(True, "DeepSeek reply received.", reply.strip())
