@@ -71,6 +71,24 @@ SAVERS = {
         "module": "julia_set",
         "class": "JuliaSet",
     },
+    "fireworks_classic": {
+        "name": "Classic Fireworks",
+        "description": "Traditional rockets bursting into peonies, rings, willows, and palms",
+        "module": "fireworks_classic",
+        "class": "FireworksClassic",
+    },
+    "fireworks_finale": {
+        "name": "Fireworks Finale",
+        "description": "Fast-paced barrage of oversized multi-color shells and crossettes",
+        "module": "fireworks_finale",
+        "class": "FireworksFinale",
+    },
+    "fireworks_puddles": {
+        "name": "Firework Puddles",
+        "description": "Slow liquid fireworks that splat, drip, and pool into glowing ripples",
+        "module": "fireworks_puddles",
+        "class": "FireworksPuddles",
+    },
     "snowy_hills": {
         "name": "Snowy Hills",
         "description": "Falling snow piling up on rolling hills under a winter sky",

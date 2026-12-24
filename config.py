@@ -5,9 +5,14 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+
+from savers import SAVERS
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "SystemScreensavers"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -67,94 +72,7 @@ DEFAULT_CONFIG = {
     **TETRIS_KEY_DEFAULTS,
 }
 
-SAVER_INFO = {
-    "retro_geometry": {
-        "name": "Retro Geometry",
-        "description": "Classic 1990s geometric shapes and colors",
-    },
-    "bouncing_balls": {
-        "name": "Bouncing Balls",
-        "description": "Classic bouncing balls with neon trails and glow",
-    },
-    "kaleidoscope": {
-        "name": "Kaleidoscope",
-        "description": "Symmetrical mirrored patterns rotating slowly",
-    },
-    "sierpinski": {
-        "name": "Sierpinski Triangle",
-        "description": "Chaos-game fractal triangle forming in color",
-    },
-    "campfire": {
-        "name": "Campfire",
-        "description": "Full-screen flickering fire with rising sparks",
-    },
-    "dragon_curve": {
-        "name": "Dragon Curve",
-        "description": "Growing neon Heighway dragon curve",
-    },
-    "matrix_rain": {
-        "name": "Matrix Rain",
-        "description": "Classic green falling glyph streams",
-    },
-    "raindrops": {
-        "name": "Raindrops",
-        "description": "Realistic rain with splashes and puddles",
-    },
-    "neon_rain": {
-        "name": "Neon Rain",
-        "description": "Tiny neon green and blue shapes falling densely",
-    },
-    "plasma_field": {
-        "name": "Plasma Field",
-        "description": "Retro mathematical plasma colors flowing smoothly",
-    },
-    "julia_set": {
-        "name": "Julia Set",
-        "description": "Morphing animated fractal in psychedelic colors",
-    },
-    "snowy_hills": {
-        "name": "Snowy Hills",
-        "description": "Falling snow piling up on rolling hills under a winter sky",
-    },
-    "merry_christmas": {
-        "name": "Merry Christmas",
-        "description": "Glowing holiday greeting with string lights and snow",
-    },
-    "holiday_candy": {
-        "name": "Holiday Candy",
-        "description": "Bouncing peppermints and wrapped candies with Happy Holidays greeting",
-    },
-    "bouncing_pumpkins": {
-        "name": "Bouncing Pumpkins",
-        "description": "Glowing jack-o'-lanterns bouncing with ember trails and sparks",
-    },
-    "haunted_house": {
-        "name": "Haunted House",
-        "description": "Moonlit haunted house with flickering windows, bats, and fog",
-    },
-    "halloween_skull": {
-        "name": "Happy Halloween Skull",
-        "description": "Glowing skull with pulsing eyes, mist, and Happy Halloween greeting",
-    },
-    "tetris_demo": {
-        "name": "Tetris Demo",
-        "description": "CPU plays a continuous demo game of Tetris with score panel",
-    },
-    "tetrimino_bounce": {
-        "name": "Bouncing Tetriminos",
-        "description": "Spinning Tetris pieces bouncing with trails and sparks",
-    },
-    "tetris_rain": {
-        "name": "Tetris Rain",
-        "description": "Matrix-style rain made of falling tetrimino shapes",
-    },
-    "tetris_vs_cpu": {
-        "name": "Tetris vs CPU",
-        "description": "Interactive human vs CPU Tetris (Enter to play, Esc to exit)",
-        "interactive": True,
-    },
-}
-
+SAVER_INFO = SAVERS
 
 def load_config() -> dict:
     """Load config, merging defaults and validating basic values."""
@@ -173,7 +91,7 @@ def load_config() -> dict:
     cfg["timeout_seconds"] = max(1, timeout)
 
     saver = cfg.get("screensaver", DEFAULT_CONFIG["screensaver"])
-    if saver not in SAVER_INFO:
+    if saver not in SAVERS:
         saver = DEFAULT_CONFIG["screensaver"]
     cfg["screensaver"] = saver
     cfg["run_on_boot"] = bool(cfg.get("run_on_boot", DEFAULT_CONFIG["run_on_boot"]))
@@ -217,7 +135,7 @@ def format_key_token(token: str) -> str:
 
 
 def is_interactive_saver(name: str) -> bool:
-    return bool(SAVER_INFO.get(name, {}).get("interactive", False))
+    return bool(SAVERS.get(name, {}).get("interactive", False))
 
 
 def normalize_holidays(value) -> list[str]:

@@ -63,6 +63,9 @@ system-screensaver restart
 - `neon_rain` — Neon Rain
 - `plasma_field` — Plasma Field
 - `julia_set` — Julia Set
+- `fireworks_classic` — Classic Fireworks (traditional rockets, peonies, rings, willows, palms)
+- `fireworks_finale` — Fireworks Finale (fast salvos, big bursts, crossettes, strobes)
+- `fireworks_puddles` — Firework Puddles (slow liquid splats dripping into glowing ripples)
 - `snowy_hills` — Snowy Hills (falling snow accumulating on rolling hills)
 - `merry_christmas` — Merry Christmas (glowing greeting, string lights, snow)
 - `holiday_candy` — Holiday Candy (bouncing candies with Happy Holidays greeting)

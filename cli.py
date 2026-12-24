@@ -206,13 +206,21 @@ def interactive_settings() -> int:
         safe_add(2, 2, status, curses.A_DIM)
 
         start_y = 4
-        for index, (label, _action) in enumerate(items):
-            attr = curses.A_REVERSE if index == selected else curses.A_NORMAL
-            safe_add(start_y + index, 2, f" {label}".ljust(max(4, w - 5)), attr)
-
         footer_y = h - 3
+        visible = max(1, footer_y - start_y)
+        offset = 0
+        if len(items) > visible:
+            offset = max(0, min(selected - visible // 2, len(items) - visible))
+        for row, index in enumerate(range(offset, min(len(items), offset + visible))):
+            label, _action = items[index]
+            attr = curses.A_REVERSE if index == selected else curses.A_NORMAL
+            safe_add(start_y + row, 2, f" {label}".ljust(max(4, w - 5)), attr)
+
         safe_add(footer_y, 2, "─" * max(0, w - 4), curses.A_DIM)
-        safe_add(footer_y + 1, 2, "↑/↓ or j/k: select   Enter: change/run   ←/→: adjust/cycle   q: quit", curses.A_DIM)
+        footer = "↑/↓ or j/k: select   Enter: change/run   ←/→: adjust/cycle   q: quit"
+        if len(items) > visible:
+            footer += f"   [{selected + 1}/{len(items)}]"
+        safe_add(footer_y + 1, 2, footer, curses.A_DIM)
         if message:
             safe_add(h - 1, 2, message, curses.A_BOLD)
         stdscr.refresh()
@@ -257,23 +265,54 @@ def interactive_settings() -> int:
             title = " Choose Screensaver "
             try:
                 stdscr.addnstr(0, max(0, (w - len(title)) // 2), title, w - 1, curses.A_BOLD)
-                stdscr.addnstr(2, 2, "↑/↓ select   Enter choose   Esc cancel", w - 3, curses.A_DIM)
+                stdscr.addnstr(
+                    2,
+                    2,
+                    f"↑/↓ select   Enter choose   Esc cancel   [{selected + 1}/{len(names)}]",
+                    w - 3,
+                    curses.A_DIM,
+                )
             except curses.error:
                 pass
-            for i, name in enumerate(names):
-                info = SAVERS[name]
+            list_top = 4
+            visible = max(1, h - 1 - list_top)
+            offset = 0
+            if len(names) > visible:
+                offset = max(0, min(selected - visible // 2, len(names) - visible))
+            for row, index in enumerate(range(offset, min(len(names), offset + visible))):
+                info = SAVERS[names[index]]
                 line = f" {info['name']} — {info['description']}"
-                attr = curses.A_REVERSE if i == selected else curses.A_NORMAL
+                attr = curses.A_REVERSE if index == selected else curses.A_NORMAL
                 try:
-                    stdscr.addnstr(4 + i, 2, line.ljust(max(4, w - 5)), w - 4, attr)
+                    stdscr.addnstr(list_top + row, 2, line.ljust(max(4, w - 5)), w - 4, attr)
+                except curses.error:
+                    pass
+            if len(names) > visible:
+                up = "▲" if offset > 0 else " "
+                down = "▼" if offset + visible < len(names) else " "
+                try:
+                    stdscr.addnstr(h - 1, 2, f"{up} more above   {down} more below", w - 3, curses.A_DIM)
                 except curses.error:
                     pass
             stdscr.refresh()
-            ch = stdscr.get_wch()
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                return None
             if ch == curses.KEY_UP or ch == "k":
                 selected = (selected - 1) % len(names)
             elif ch == curses.KEY_DOWN or ch == "j":
                 selected = (selected + 1) % len(names)
+            elif ch == curses.KEY_HOME:
+                selected = 0
+            elif ch == curses.KEY_END:
+                selected = len(names) - 1
+            elif ch == curses.KEY_PPAGE:
+                selected = max(0, selected - visible)
+            elif ch == curses.KEY_NPAGE:
+                selected = min(len(names) - 1, selected + visible)
             elif ch in ("\n", "\r", curses.KEY_ENTER):
                 return names[selected]
             elif ch in ("\x1b", "q"):
