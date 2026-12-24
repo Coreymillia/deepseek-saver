@@ -72,6 +72,7 @@ class ScreensaverDaemon:
         self.verbose = verbose
         self.running = True
         self.proc: subprocess.Popen | None = None
+        self.proc_interactive = False
         self.lock_fp = None
         self.monitor = InputMonitor()
         self.log_file = None
@@ -143,16 +144,19 @@ class ScreensaverDaemon:
                 stdout=self.log_file,
                 stderr=self.log_file,
             )
+            self.proc_interactive = appconfig.is_interactive_saver(saver_name)
             logger.info("Started screensaver %s (pid %s)", saver_name, self.proc.pid)
             self.write_state(True, saver_name)
         except Exception:
             logger.exception("Failed to start screensaver")
             self.proc = None
+            self.proc_interactive = False
             self.write_state(False)
 
     def stop_screensaver(self) -> None:
         proc = self.proc
         self.proc = None
+        self.proc_interactive = False
         if proc is not None and proc.poll() is None:
             logger.info("Stopping screensaver (pid %s)", proc.pid)
             try:
@@ -209,12 +213,13 @@ class ScreensaverDaemon:
                 now = time.monotonic()
 
                 if self.proc is not None:
-                    if activity:
+                    if activity and not self.proc_interactive:
                         self.stop_screensaver()
                         idle_since = now
                     elif self.proc.poll() is not None:
                         logger.info("Screensaver exited (code %s)", self.proc.returncode)
                         self.proc = None
+                        self.proc_interactive = False
                         self.write_state(False)
                         idle_since = now
                 else:

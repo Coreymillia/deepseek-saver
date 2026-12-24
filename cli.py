@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -17,7 +18,12 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 import config as appconfig  # noqa: E402
+import holiday_sync  # noqa: E402
+from overlay import deepseek_state  # noqa: E402
 from savers import SAVERS  # noqa: E402
+
+CLOCK_MODES = ("off", "24h", "12h")
+CLOCK_LABELS = {"off": "Off", "24h": "24h UTC", "12h": "12h UTC"}
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +117,17 @@ def stop_daemon(quiet: bool = False) -> bool:
     return False
 
 
+def refresh_holidays(cfg: dict) -> tuple[int, int, list[str]]:
+    """Fetch current and next year's Chinese holidays into cfg."""
+    year = datetime.now(timezone.utc).year
+    fetched, errors = holiday_sync.fetch_china_holidays([year, year + 1])
+    before = set(cfg.get("deepseek_holidays", []))
+    merged = appconfig.normalize_holidays(list(before) + fetched)
+    added = len(set(merged) - before)
+    cfg["deepseek_holidays"] = merged
+    return added, len(merged), errors
+
+
 def run_preview(saver_name: str | None = None) -> int:
     cfg = appconfig.load_config()
     name = saver_name or cfg["screensaver"]
@@ -139,6 +156,12 @@ def print_status() -> None:
     print(f"  Screensaver:    {saver_name} ({saver})")
     boot_state = "On" if appconfig.autostart_enabled() else "Off"
     print(f"  Run on boot:    {boot_state}")
+    print(f"  DeepSeek dot:   {'On' if cfg.get('deepseek_dot') else 'Off'} ({cfg.get('deepseek_dot_size', 4)} px)")
+    print(f"  DeepSeek clock: {CLOCK_LABELS.get(cfg.get('deepseek_clock', 'off'), 'Off')}")
+    holidays = cfg.get("deepseek_holidays", [])
+    print(f"  DeepSeek hols:  {len(holidays)} dates (editable in config)")
+    phase, _color = deepseek_state(holidays=holidays)
+    print(f"  DeepSeek now:   {phase} (UTC)")
     print(f"  Daemon:         running (PID {pid})" if pid else "  Daemon:         stopped")
     if pid and state.get("screensaver_active"):
         print("  Currently:      screensaver active")
@@ -256,6 +279,125 @@ def interactive_settings() -> int:
             elif ch in ("\x1b", "q"):
                 return None
 
+    def remap_tetris_keys(stdscr, cfg) -> str:
+        actions = [
+            ("Move left", "tetris_key_left"),
+            ("Move right", "tetris_key_right"),
+            ("Soft drop", "tetris_key_soft_drop"),
+            ("Hard drop", "tetris_key_hard_drop"),
+            ("Rotate clockwise", "tetris_key_rotate_cw"),
+            ("Rotate counter-clockwise", "tetris_key_rotate_ccw"),
+            ("Hold piece", "tetris_key_hold"),
+        ]
+
+        def key_token_from_curses(ch) -> str | None:
+            if isinstance(ch, int):
+                mapping = {
+                    curses.KEY_LEFT: "left",
+                    curses.KEY_RIGHT: "right",
+                    curses.KEY_UP: "up",
+                    curses.KEY_DOWN: "down",
+                    curses.KEY_ENTER: "enter",
+                }
+                return mapping.get(ch)
+            if ch in ("\n", "\r"):
+                return "enter"
+            if ch == "\t":
+                return "tab"
+            if ch == " ":
+                return "space"
+            if ch == "\x1b":
+                return None
+            if isinstance(ch, str) and len(ch) == 1 and ch.isalnum():
+                return ch.lower()
+            return None
+
+        selected = 0
+        message = ""
+        items = [(label, key) for label, key in actions] + [
+            ("Reset defaults", "__reset__"),
+            ("Back", "__back__"),
+        ]
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            title = " Tetris Controls "
+            try:
+                stdscr.addnstr(0, max(0, (w - len(title)) // 2), title, w - 1, curses.A_BOLD)
+                stdscr.addnstr(2, 2, "↑/↓ select   Enter rebind   Esc back", w - 3, curses.A_DIM)
+            except curses.error:
+                pass
+            for i, (label, key) in enumerate(items):
+                if key.startswith("__"):
+                    line = f" {label}"
+                else:
+                    line = f" {label}: {appconfig.format_key_token(cfg.get(key, ''))}"
+                attr = curses.A_REVERSE if i == selected else curses.A_NORMAL
+                try:
+                    stdscr.addnstr(4 + i, 2, line.ljust(max(4, w - 5)), w - 4, attr)
+                except curses.error:
+                    pass
+            if message:
+                try:
+                    stdscr.addnstr(h - 1, 2, message, w - 3, curses.A_BOLD)
+                except curses.error:
+                    pass
+            stdscr.refresh()
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                return ""
+            if ch == curses.KEY_UP or ch == "k":
+                selected = (selected - 1) % len(items)
+            elif ch == curses.KEY_DOWN or ch == "j":
+                selected = (selected + 1) % len(items)
+            elif ch in ("\x1b", "q", "Q"):
+                return message
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                label, key = items[selected]
+                if key == "__back__":
+                    return message
+                if key == "__reset__":
+                    for config_key, default in appconfig.TETRIS_KEY_DEFAULTS.items():
+                        cfg[config_key] = default
+                    appconfig.save_config(cfg)
+                    message = "Tetris controls reset to defaults"
+                    continue
+                message = ""
+                try:
+                    stdscr.move(h - 1, 0)
+                    stdscr.clrtoeol()
+                    stdscr.addnstr(h - 1, 2, f"Press new key for {label} (Esc cancel)...", w - 3)
+                    stdscr.refresh()
+                except curses.error:
+                    pass
+                try:
+                    new_ch = stdscr.get_wch()
+                except (curses.error, KeyboardInterrupt):
+                    continue
+                if isinstance(new_ch, str) and new_ch == "\x1b":
+                    message = "Rebind cancelled"
+                    continue
+                token = key_token_from_curses(new_ch)
+                if not token:
+                    message = "Unsupported key"
+                    continue
+                token = appconfig.normalize_key_token(token, cfg.get(key, ""))
+                conflict = None
+                for other_label, other_key in actions:
+                    if other_key != key and cfg.get(other_key) == token:
+                        conflict = other_label
+                        break
+                if conflict:
+                    message = f"{appconfig.format_key_token(token)} already used by {conflict}"
+                    continue
+                cfg[key] = token
+                appconfig.save_config(cfg)
+                message = f"{label} bound to {appconfig.format_key_token(token)}"
+        return message
+
     def _main(stdscr):
         curses.curs_set(0)
         stdscr.keypad(True)
@@ -267,6 +409,11 @@ def interactive_settings() -> int:
                 (f"Timeout: {appconfig.format_timeout(cfg['timeout_seconds'])}", "timeout"),
                 (f"Screensaver: {SAVERS[cfg['screensaver']]['name']}", "saver"),
                 (f"Run on boot: {'On' if appconfig.autostart_enabled() else 'Off'}", "boot"),
+                (f"DeepSeek dot: {'On' if cfg.get('deepseek_dot') else 'Off'}", "deepseek_dot"),
+                (f"DeepSeek dot size: {cfg.get('deepseek_dot_size', 4)} px", "deepseek_dot_size"),
+                (f"DeepSeek clock: {CLOCK_LABELS.get(cfg.get('deepseek_clock', 'off'), 'Off')}", "deepseek_clock"),
+                (f"DeepSeek holidays: {len(cfg.get('deepseek_holidays', []))} dates (Enter: refresh)", "deepseek_holidays"),
+                ("Tetris controls (Enter: remap)", "tetris_keys"),
                 ("Preview now", "preview"),
                 ("Status", "status"),
                 ("Quit", "quit"),
@@ -304,6 +451,23 @@ def interactive_settings() -> int:
                     cfg["screensaver"] = name
                     appconfig.save_config(cfg)
                     message = f"Screensaver set to {SAVERS[name]['name']}"
+                elif action == "deepseek_dot":
+                    cfg["deepseek_dot"] = not cfg.get("deepseek_dot", False)
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek dot {'enabled' if cfg['deepseek_dot'] else 'disabled'}"
+                elif action == "deepseek_dot_size":
+                    size = int(cfg.get("deepseek_dot_size", 4))
+                    size += 1 if ch == curses.KEY_RIGHT else -1
+                    cfg["deepseek_dot_size"] = max(2, min(32, size))
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek dot size: {cfg['deepseek_dot_size']} px"
+                elif action == "deepseek_clock":
+                    current = cfg.get("deepseek_clock", "off")
+                    index = CLOCK_MODES.index(current) if current in CLOCK_MODES else 0
+                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(CLOCK_MODES)
+                    cfg["deepseek_clock"] = CLOCK_MODES[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek clock: {CLOCK_LABELS[cfg['deepseek_clock']]}"
             elif ch in ("\n", "\r", curses.KEY_ENTER):
                 if action == "quit":
                     return
@@ -331,6 +495,40 @@ def interactive_settings() -> int:
                         message = "Run on boot enabled (also starts on next login)"
                     else:
                         message = "Run on boot disabled (current daemon still running)"
+                elif action == "deepseek_dot":
+                    cfg["deepseek_dot"] = not cfg.get("deepseek_dot", False)
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek dot {'enabled' if cfg['deepseek_dot'] else 'disabled'}"
+                elif action == "deepseek_dot_size":
+                    value = prompt_number(
+                        stdscr,
+                        f"DeepSeek dot radius in px (2-32) [{cfg.get('deepseek_dot_size', 4)}]:",
+                        int(cfg.get("deepseek_dot_size", 4)),
+                    )
+                    if value is not None:
+                        cfg["deepseek_dot_size"] = max(2, min(32, value))
+                        appconfig.save_config(cfg)
+                        message = f"DeepSeek dot size: {cfg['deepseek_dot_size']} px"
+                elif action == "deepseek_clock":
+                    current = cfg.get("deepseek_clock", "off")
+                    index = CLOCK_MODES.index(current) if current in CLOCK_MODES else 0
+                    index = (index + 1) % len(CLOCK_MODES)
+                    cfg["deepseek_clock"] = CLOCK_MODES[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek clock: {CLOCK_LABELS[cfg['deepseek_clock']]}"
+                elif action == "deepseek_holidays":
+                    added, total, errors = refresh_holidays(cfg)
+                    appconfig.save_config(cfg)
+                    if total:
+                        message = f"Holidays refreshed: {total} dates (+{added})"
+                    else:
+                        message = "Holiday refresh failed"
+                    if errors:
+                        message += " (some years unavailable)"
+                elif action == "tetris_keys":
+                    message = remap_tetris_keys(stdscr, cfg) or "Tetris controls closed"
+                    curses.curs_set(0)
+                    stdscr.keypad(True)
                 elif action == "preview":
                     curses.def_prog_mode()
                     curses.endwin()
@@ -353,6 +551,10 @@ def interactive_settings() -> int:
                         f" Timeout:        {appconfig.format_timeout(cfg['timeout_seconds'])}",
                         f" Screensaver:    {SAVERS[cfg['screensaver']]['name']} ({cfg['screensaver']})",
                         f" Run on boot:    {'On' if appconfig.autostart_enabled() else 'Off'}",
+                        f" DeepSeek dot:   {'On' if cfg.get('deepseek_dot') else 'Off'} ({cfg.get('deepseek_dot_size', 4)} px)",
+                        f" DeepSeek clock: {CLOCK_LABELS.get(cfg.get('deepseek_clock', 'off'), 'Off')}",
+                        f" DeepSeek hols:  {len(cfg.get('deepseek_holidays', []))} dates",
+                        f" DeepSeek now:   {deepseek_state(holidays=cfg.get('deepseek_holidays', []))[0]} (UTC)",
                     ]
                     pid = daemon_running()
                     lines.append(f" Daemon:         running (PID {pid})" if pid else " Daemon:         stopped")
@@ -417,6 +619,54 @@ def cmd_timeout(args) -> int:
     return 0
 
 
+def cmd_holidays(args) -> int:
+    cfg = appconfig.load_config()
+    action = args.action or "list"
+    if action == "list":
+        dates = cfg.get("deepseek_holidays", [])
+        if not dates:
+            print("No DeepSeek holidays configured. Run 'system-screensaver holidays update'.")
+            return 0
+        print(f"DeepSeek holidays ({len(dates)} dates, always off-peak):")
+        for d in dates:
+            print(f"  {d}")
+        return 0
+    if action == "update":
+        added, total, errors = refresh_holidays(cfg)
+        appconfig.save_config(cfg)
+        print(f"Holidays updated: {total} dates (+{added} new)")
+        for err in errors:
+            print(f"  skipped {err}", file=sys.stderr)
+        return 0 if total or not errors else 1
+    if action == "clear":
+        cfg["deepseek_holidays"] = []
+        appconfig.save_config(cfg)
+        print("DeepSeek holidays cleared.")
+        return 0
+    if action in ("add", "remove"):
+        if not args.date:
+            print(f"Usage: system-screensaver holidays {action} YYYY-MM-DD", file=sys.stderr)
+            return 2
+        dates = set(cfg.get("deepseek_holidays", []))
+        if action == "add":
+            normalized = appconfig.normalize_holidays([args.date])
+            if not normalized:
+                print(f"Invalid date {args.date!r}; use YYYY-MM-DD", file=sys.stderr)
+                return 2
+            dates.add(normalized[0])
+            print(f"Added holiday {normalized[0]}")
+        else:
+            if args.date not in dates:
+                print(f"{args.date} is not in the holiday list", file=sys.stderr)
+                return 1
+            dates.discard(args.date)
+            print(f"Removed holiday {args.date}")
+        cfg["deepseek_holidays"] = appconfig.normalize_holidays(list(dates))
+        appconfig.save_config(cfg)
+        return 0
+    return 2
+
+
 def cmd_saver(args) -> int:
     cfg = appconfig.load_config()
     if args.name == "list":
@@ -460,6 +710,13 @@ def main() -> int:
     p_saver = sub.add_parser("saver", help="show, list, or choose the screensaver design")
     p_saver.add_argument("name", nargs="?", help="saver name, or 'list'")
     p_saver.set_defaults(func=cmd_saver)
+
+    p_holidays = sub.add_parser("holidays", help="manage DeepSeek (Chinese) public holidays")
+    p_holidays.add_argument(
+        "action", nargs="?", choices=("list", "update", "add", "remove", "clear"), default="list"
+    )
+    p_holidays.add_argument("date", nargs="?", help="YYYY-MM-DD for add/remove")
+    p_holidays.set_defaults(func=cmd_holidays)
 
     p_preview = sub.add_parser("preview", help="run the screensaver now for testing")
     p_preview.add_argument("name", nargs="?")

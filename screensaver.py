@@ -17,6 +17,8 @@ PROJECT_DIR = Path(__file__).resolve().parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
+import config as appconfig  # noqa: E402
+from overlay import DeepSeekOverlay  # noqa: E402
 from savers import get_saver  # noqa: E402
 
 _started = time.monotonic()
@@ -68,6 +70,20 @@ def run(saver_name: str) -> int:
         pygame.mouse.set_visible(False)
 
         saver = get_saver(saver_name, width, height)
+        interactive = bool(getattr(saver, "interactive", False))
+        if interactive:
+            # Interactive savers show a cursor for on-screen buttons and only
+            # exit via their own handler (ESC for Tetris vs CPU).
+            pygame.mouse.set_visible(True)
+        cfg = appconfig.load_config()
+        deepseek_overlay = DeepSeekOverlay(
+            width,
+            height,
+            show_dot=cfg.get("deepseek_dot", False),
+            clock_mode=cfg.get("deepseek_clock", "off"),
+            holidays=cfg.get("deepseek_holidays", []),
+            dot_radius=cfg.get("deepseek_dot_size", 4),
+        )
         clock = pygame.time.Clock()
 
         while _running:
@@ -75,6 +91,11 @@ def run(saver_name: str) -> int:
                 if event.type == pygame.QUIT:
                     _running = False
                     break
+                if interactive:
+                    if saver.handle_event(event):
+                        _running = False
+                        break
+                    continue
                 if event.type == pygame.KEYDOWN:
                     # Any key dismisses the screensaver.
                     _running = False
@@ -93,6 +114,7 @@ def run(saver_name: str) -> int:
 
             saver.update()
             saver.draw(screen)
+            deepseek_overlay.draw(screen)
             pygame.display.flip()
             clock.tick(30)
     finally:

@@ -71,6 +71,67 @@ SAVERS = {
         "module": "julia_set",
         "class": "JuliaSet",
     },
+    "snowy_hills": {
+        "name": "Snowy Hills",
+        "description": "Falling snow piling up on rolling hills under a winter sky",
+        "module": "snowy_hills",
+        "class": "SnowyHills",
+    },
+    "merry_christmas": {
+        "name": "Merry Christmas",
+        "description": "Glowing holiday greeting with string lights and snow",
+        "module": "merry_christmas",
+        "class": "MerryChristmas",
+    },
+    "holiday_candy": {
+        "name": "Holiday Candy",
+        "description": "Bouncing peppermints and wrapped candies with Happy Holidays greeting",
+        "module": "holiday_candy",
+        "class": "HolidayCandy",
+    },
+    "bouncing_pumpkins": {
+        "name": "Bouncing Pumpkins",
+        "description": "Glowing jack-o'-lanterns bouncing with ember trails and sparks",
+        "module": "bouncing_pumpkins",
+        "class": "BouncingPumpkins",
+    },
+    "haunted_house": {
+        "name": "Haunted House",
+        "description": "Moonlit haunted house with flickering windows, bats, and fog",
+        "module": "haunted_house",
+        "class": "HauntedHouse",
+    },
+    "halloween_skull": {
+        "name": "Happy Halloween Skull",
+        "description": "Glowing skull with pulsing eyes, mist, and Happy Halloween greeting",
+        "module": "halloween_skull",
+        "class": "HalloweenSkull",
+    },
+    "tetris_demo": {
+        "name": "Tetris Demo",
+        "description": "CPU plays a continuous demo game of Tetris with score panel",
+        "module": "tetris_demo",
+        "class": "TetrisDemo",
+    },
+    "tetrimino_bounce": {
+        "name": "Bouncing Tetriminos",
+        "description": "Spinning Tetris pieces bouncing with trails and sparks",
+        "module": "tetrimino_bounce",
+        "class": "TetriminoBounce",
+    },
+    "tetris_rain": {
+        "name": "Tetris Rain",
+        "description": "Matrix-style rain made of falling tetrimino shapes",
+        "module": "tetris_rain",
+        "class": "TetrisRain",
+    },
+    "tetris_vs_cpu": {
+        "name": "Tetris vs CPU",
+        "description": "Interactive human vs CPU Tetris (Enter to play, Esc to exit)",
+        "module": "tetris_vs_cpu",
+        "class": "TetrisVsCpu",
+        "interactive": True,
+    },
 }
 
 
@@ -79,3 +140,7 @@ def get_saver(name: str, width: int, height: int):
     module = importlib.import_module(f".{info['module']}", __name__)
     cls = getattr(module, info["class"])
     return cls(width, height)
+
+
+def is_interactive(name: str) -> bool:
+    return bool(SAVERS.get(name, {}).get("interactive", False))

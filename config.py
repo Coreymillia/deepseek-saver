@@ -32,10 +32,39 @@ DAEMON_SCRIPT = PROJECT_DIR / "screensaverd.py"
 CLI_SCRIPT = PROJECT_DIR / "cli.py"
 SCREENSAVER_SCRIPT = PROJECT_DIR / "screensaver.py"
 
+TETRIS_KEY_DEFAULTS = {
+    "tetris_key_left": "left",
+    "tetris_key_right": "right",
+    "tetris_key_soft_drop": "down",
+    "tetris_key_hard_drop": "space",
+    "tetris_key_rotate_cw": "x",
+    "tetris_key_rotate_ccw": "z",
+    "tetris_key_hold": "c",
+}
+
+NAMED_KEY_TOKENS = ("left", "right", "up", "down", "space", "enter", "tab", "shift", "ctrl", "alt")
+KEY_DISPLAY = {
+    "left": "←",
+    "right": "→",
+    "up": "↑",
+    "down": "↓",
+    "space": "SPACE",
+    "enter": "ENTER",
+    "tab": "TAB",
+    "shift": "SHIFT",
+    "ctrl": "CTRL",
+    "alt": "ALT",
+}
+
 DEFAULT_CONFIG = {
     "timeout_seconds": 600,
     "screensaver": "retro_geometry",
     "run_on_boot": True,
+    "deepseek_dot": False,
+    "deepseek_dot_size": 4,
+    "deepseek_clock": "off",
+    "deepseek_holidays": [],
+    **TETRIS_KEY_DEFAULTS,
 }
 
 SAVER_INFO = {
@@ -83,6 +112,47 @@ SAVER_INFO = {
         "name": "Julia Set",
         "description": "Morphing animated fractal in psychedelic colors",
     },
+    "snowy_hills": {
+        "name": "Snowy Hills",
+        "description": "Falling snow piling up on rolling hills under a winter sky",
+    },
+    "merry_christmas": {
+        "name": "Merry Christmas",
+        "description": "Glowing holiday greeting with string lights and snow",
+    },
+    "holiday_candy": {
+        "name": "Holiday Candy",
+        "description": "Bouncing peppermints and wrapped candies with Happy Holidays greeting",
+    },
+    "bouncing_pumpkins": {
+        "name": "Bouncing Pumpkins",
+        "description": "Glowing jack-o'-lanterns bouncing with ember trails and sparks",
+    },
+    "haunted_house": {
+        "name": "Haunted House",
+        "description": "Moonlit haunted house with flickering windows, bats, and fog",
+    },
+    "halloween_skull": {
+        "name": "Happy Halloween Skull",
+        "description": "Glowing skull with pulsing eyes, mist, and Happy Halloween greeting",
+    },
+    "tetris_demo": {
+        "name": "Tetris Demo",
+        "description": "CPU plays a continuous demo game of Tetris with score panel",
+    },
+    "tetrimino_bounce": {
+        "name": "Bouncing Tetriminos",
+        "description": "Spinning Tetris pieces bouncing with trails and sparks",
+    },
+    "tetris_rain": {
+        "name": "Tetris Rain",
+        "description": "Matrix-style rain made of falling tetrimino shapes",
+    },
+    "tetris_vs_cpu": {
+        "name": "Tetris vs CPU",
+        "description": "Interactive human vs CPU Tetris (Enter to play, Esc to exit)",
+        "interactive": True,
+    },
 }
 
 
@@ -107,7 +177,66 @@ def load_config() -> dict:
         saver = DEFAULT_CONFIG["screensaver"]
     cfg["screensaver"] = saver
     cfg["run_on_boot"] = bool(cfg.get("run_on_boot", DEFAULT_CONFIG["run_on_boot"]))
+    cfg["deepseek_dot"] = bool(cfg.get("deepseek_dot", DEFAULT_CONFIG["deepseek_dot"]))
+    try:
+        dot_size = int(cfg.get("deepseek_dot_size", DEFAULT_CONFIG["deepseek_dot_size"]))
+    except (TypeError, ValueError):
+        dot_size = DEFAULT_CONFIG["deepseek_dot_size"]
+    cfg["deepseek_dot_size"] = max(2, min(32, dot_size))
+    clock_mode = cfg.get("deepseek_clock", DEFAULT_CONFIG["deepseek_clock"])
+    if clock_mode not in ("off", "24h", "12h"):
+        clock_mode = DEFAULT_CONFIG["deepseek_clock"]
+    cfg["deepseek_clock"] = clock_mode
+    cfg["deepseek_holidays"] = normalize_holidays(cfg.get("deepseek_holidays"))
+    for key, default in TETRIS_KEY_DEFAULTS.items():
+        cfg[key] = normalize_key_token(cfg.get(key, default), default)
     return cfg
+
+
+def normalize_key_token(value, default: str) -> str:
+    """Normalize a Tetris key binding to an internal token."""
+    if not isinstance(value, str):
+        return default
+    token = value.strip().lower()
+    aliases = {"return": "enter", "control": "ctrl", "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down"}
+    token = aliases.get(token, token)
+    if token in NAMED_KEY_TOKENS:
+        return token
+    if len(token) == 1 and token.isalnum():
+        return token
+    return default
+
+
+def format_key_token(token: str) -> str:
+    """Human-friendly label for a key token."""
+    if token in KEY_DISPLAY:
+        return KEY_DISPLAY[token]
+    if len(token) == 1:
+        return token.upper()
+    return token.upper()
+
+
+def is_interactive_saver(name: str) -> bool:
+    return bool(SAVER_INFO.get(name, {}).get("interactive", False))
+
+
+def normalize_holidays(value) -> list[str]:
+    """Keep only valid ISO dates, deduplicated and sorted."""
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    from datetime import date
+
+    valid: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        try:
+            date.fromisoformat(text)
+        except ValueError:
+            continue
+        valid.add(text)
+    return sorted(valid)
 
 
 def save_config(cfg: dict) -> None:
