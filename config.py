@@ -13,12 +13,15 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 from savers import SAVERS
+from deepseek_chat import DEFAULT_PERSONA, DEEPSEEK_THINKING_MODES, PERSONA_IDS
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "SystemScreensavers"
 CONFIG_PATH = CONFIG_DIR / "config.json"
 
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "system-screensaver"
 LOG_PATH = STATE_DIR / "daemon.log"
+TYPING_STATS_PATH = STATE_DIR / "typing_stats.json"
+DEEPSEEK_CHAT_SESSIONS_PATH = STATE_DIR / "deepseek_chat_sessions.json"
 
 AUTOSTART_PATH = (
     Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
@@ -69,6 +72,9 @@ DEFAULT_CONFIG = {
     "deepseek_dot_size": 4,
     "deepseek_clock": "off",
     "deepseek_holidays": [],
+    "deepseek_api_key": "",
+    "deepseek_persona": DEFAULT_PERSONA,
+    "deepseek_thinking": "off",
     **TETRIS_KEY_DEFAULTS,
 }
 
@@ -106,6 +112,17 @@ def load_config() -> dict:
         clock_mode = DEFAULT_CONFIG["deepseek_clock"]
     cfg["deepseek_clock"] = clock_mode
     cfg["deepseek_holidays"] = normalize_holidays(cfg.get("deepseek_holidays"))
+    api_key = cfg.get("deepseek_api_key", "")
+    cfg["deepseek_api_key"] = api_key.strip() if isinstance(api_key, str) else ""
+    persona = cfg.get("deepseek_persona", DEFAULT_PERSONA)
+    if persona not in PERSONA_IDS:
+        persona = DEFAULT_PERSONA
+    cfg["deepseek_persona"] = persona
+    thinking = cfg.get("deepseek_thinking", "off")
+    thinking = thinking.strip().lower() if isinstance(thinking, str) else "off"
+    if thinking not in DEEPSEEK_THINKING_MODES:
+        thinking = "off"
+    cfg["deepseek_thinking"] = thinking
     for key, default in TETRIS_KEY_DEFAULTS.items():
         cfg[key] = normalize_key_token(cfg.get(key, default), default)
     return cfg
@@ -162,7 +179,15 @@ def save_config(cfg: dict) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG_PATH.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     tmp.replace(CONFIG_PATH)
+    try:
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError:
+        pass
 
 
 def ensure_state_dir() -> None:

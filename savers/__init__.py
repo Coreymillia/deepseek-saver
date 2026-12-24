@@ -150,6 +150,27 @@ SAVERS = {
         "class": "TetrisVsCpu",
         "interactive": True,
     },
+    "typing_test": {
+        "name": "Typing Speed Test",
+        "description": "Interactive typing test with live WPM, today's best, and all-time best (Esc to exit)",
+        "module": "typing_test",
+        "class": "TypingTest",
+        "interactive": True,
+    },
+    "deepseek_greeter": {
+        "name": "DeepSeek Greeter",
+        "description": "Short in-persona DeepSeek greeting (Esc to exit)",
+        "module": "deepseek_greeter",
+        "class": "DeepSeekGreeter",
+        "interactive": True,
+    },
+    "deepseek_chat": {
+        "name": "DeepSeek Chat",
+        "description": "Chat with the DeepSeek persona bot (Esc to exit)",
+        "module": "deepseek_chat_saver",
+        "class": "DeepSeekChat",
+        "interactive": True,
+    },
 }
 
 

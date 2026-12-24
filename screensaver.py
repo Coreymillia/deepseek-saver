@@ -72,9 +72,9 @@ def run(saver_name: str) -> int:
         saver = get_saver(saver_name, width, height)
         interactive = bool(getattr(saver, "interactive", False))
         if interactive:
-            # Interactive savers show a cursor for on-screen buttons and only
-            # exit via their own handler (ESC for Tetris vs CPU).
-            pygame.mouse.set_visible(True)
+            # Interactive savers only exit via their own handler and may
+            # request a hidden cursor (e.g. text-only savers).
+            pygame.mouse.set_visible(bool(getattr(saver, "show_cursor", True)))
         cfg = appconfig.load_config()
         deepseek_overlay = DeepSeekOverlay(
             width,

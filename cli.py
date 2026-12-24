@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,6 +22,13 @@ import config as appconfig  # noqa: E402
 import holiday_sync  # noqa: E402
 from overlay import deepseek_state  # noqa: E402
 from savers import SAVERS  # noqa: E402
+from deepseek_chat import (  # noqa: E402
+    DEEPSEEK_THINKING_LABELS,
+    DEEPSEEK_THINKING_MODES,
+    PERSONAS,
+    PERSONA_IDS,
+    persona_name,
+)
 
 CLOCK_MODES = ("off", "24h", "12h")
 CLOCK_LABELS = {"off": "Off", "24h": "24h UTC", "12h": "12h UTC"}
@@ -162,6 +170,9 @@ def print_status() -> None:
     print(f"  DeepSeek hols:  {len(holidays)} dates (editable in config)")
     phase, _color = deepseek_state(holidays=holidays)
     print(f"  DeepSeek now:   {phase} (UTC)")
+    print(f"  DeepSeek key:   {'Set' if cfg.get('deepseek_api_key') else 'Not set'}")
+    print(f"  DeepSeek who:   {persona_name(cfg.get('deepseek_persona', 'neutral'))}")
+    print(f"  DeepSeek think: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}")
     print(f"  Daemon:         running (PID {pid})" if pid else "  Daemon:         stopped")
     if pid and state.get("screensaver_active"):
         print("  Currently:      screensaver active")
@@ -255,6 +266,221 @@ def interactive_settings() -> int:
                 buf += ch
             elif len(buf) < 6:
                 pass
+
+    def prompt_text(stdscr, prompt: str, mask: bool = True) -> str | None:
+        def read_clipboard() -> str | None:
+            candidates = (
+                ("wl-paste", ["wl-paste", "--no-newline"]),
+                ("xclip", ["xclip", "-selection", "clipboard", "-o"]),
+                ("xsel", ["xsel", "--clipboard", "--output"]),
+            )
+            for name, cmd in candidates:
+                if shutil.which(name) is None:
+                    continue
+                try:
+                    result = subprocess.run(
+                        cmd, capture_output=True, timeout=2, text=True, check=False
+                    )
+                except Exception:
+                    continue
+                if result.returncode == 0:
+                    return result.stdout
+            return None
+
+        def write_terminal(sequence: str) -> None:
+            try:
+                sys.stdout.write(sequence)
+                sys.stdout.flush()
+            except OSError:
+                pass
+
+        def read_wch(timeout_ms: int | None = None):
+            if timeout_ms is None:
+                try:
+                    return stdscr.get_wch()
+                except curses.error:
+                    return None
+            stdscr.timeout(timeout_ms)
+            try:
+                value = stdscr.get_wch()
+            except curses.error:
+                value = None
+            finally:
+                stdscr.timeout(-1)
+            if value == -1:
+                return None
+            return value
+
+        def append_text(text: str) -> None:
+            nonlocal buf
+            clean = "".join(
+                c for c in text if c.isprintable() and c not in ("\n", "\r")
+            )
+            if clean:
+                buf += clean
+
+        if hasattr(curses, "set_escdelay"):
+            try:
+                curses.set_escdelay(25)
+            except curses.error:
+                pass
+
+        curses.curs_set(1)
+        stdscr.nodelay(False)
+        buf = ""
+        # Enable bracketed paste so terminal paste (keys or mouse) arrives intact.
+        write_terminal("\x1b[?2004h")
+        try:
+            while True:
+                h, w = stdscr.getmaxyx()
+                limit = max(8, w - len(prompt) - 48)
+                if mask:
+                    shown = "*" * min(len(buf), limit)
+                else:
+                    shown = buf[-limit:] if len(buf) > limit else buf
+                try:
+                    stdscr.move(h - 1, 0)
+                    stdscr.clrtoeol()
+                    stdscr.addnstr(
+                        h - 1,
+                        2,
+                        f"{prompt} {shown}  (Enter save, Esc cancel, Ctrl+V paste, Ctrl+U clear)",
+                        w - 3,
+                    )
+                    stdscr.refresh()
+                except curses.error:
+                    pass
+                try:
+                    ch = stdscr.get_wch()
+                except curses.error:
+                    continue
+                except KeyboardInterrupt:
+                    return None
+                if ch in ("\n", "\r", curses.KEY_ENTER):
+                    return buf
+                if ch == "\x16":  # Ctrl+V: read the system clipboard.
+                    clip = read_clipboard()
+                    if clip:
+                        append_text(clip)
+                    continue
+                if ch == "\x1b":
+                    # Distinguish a bare Esc (cancel) from an escape sequence
+                    # such as the start of a bracketed paste.
+                    nxt = read_wch(30)
+                    if nxt is None:
+                        return None
+                    if nxt not in ("[", "O"):
+                        return None
+                    seq = ""
+                    for _ in range(8):
+                        c = read_wch(30)
+                        if c is None:
+                            break
+                        if isinstance(c, str):
+                            seq += c
+                            if c.isalpha() or c == "~":
+                                break
+                    if nxt == "[" and seq.startswith("200") and seq.endswith("~"):
+                        # Bracketed paste: consume until ESC[201~.
+                        payload = ""
+                        while True:
+                            c = read_wch()
+                            if c is None:
+                                break
+                            if c == "\x1b":
+                                tail = ""
+                                for _ in range(6):
+                                    t = read_wch(30)
+                                    if t is None:
+                                        break
+                                    if isinstance(t, str):
+                                        tail += t
+                                if tail.startswith("[201~"):
+                                    break
+                                payload += "\x1b" + tail
+                            elif isinstance(c, str):
+                                payload += c
+                        append_text(payload)
+                        continue
+                    return None
+                if ch in ("\b", "\x7f", curses.KEY_BACKSPACE):
+                    buf = buf[:-1]
+                elif ch == "\x15":  # Ctrl+U: clear.
+                    buf = ""
+                elif isinstance(ch, str) and ch.isprintable() and ch not in ("\n", "\r"):
+                    buf += ch
+        finally:
+            write_terminal("\x1b[?2004l")
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            try:
+                stdscr.timeout(-1)
+            except curses.error:
+                pass
+
+    def choose_persona(stdscr, current: str) -> str | None:
+        names = list(PERSONA_IDS)
+        selected = names.index(current) if current in names else 0
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            title = " Choose DeepSeek Persona "
+            try:
+                stdscr.addnstr(0, max(0, (w - len(title)) // 2), title, w - 1, curses.A_BOLD)
+                stdscr.addnstr(
+                    2,
+                    2,
+                    f"↑/↓ select   Enter choose   Esc cancel   [{selected + 1}/{len(names)}]",
+                    w - 3,
+                    curses.A_DIM,
+                )
+            except curses.error:
+                pass
+            list_top = 4
+            visible = max(1, h - 1 - list_top)
+            offset = 0
+            if len(names) > visible:
+                offset = max(0, min(selected - visible // 2, len(names) - visible))
+            for row, index in enumerate(range(offset, min(len(names), offset + visible))):
+                persona = PERSONAS[index]
+                line = f" {persona['name']}"
+                attr = curses.A_REVERSE if index == selected else curses.A_NORMAL
+                try:
+                    stdscr.addnstr(list_top + row, 2, line.ljust(max(4, w - 5)), w - 4, attr)
+                except curses.error:
+                    pass
+            if len(names) > visible:
+                up = "▲" if offset > 0 else " "
+                down = "▼" if offset + visible < len(names) else " "
+                try:
+                    stdscr.addnstr(h - 1, 2, f"{up} more above   {down} more below", w - 3, curses.A_DIM)
+                except curses.error:
+                    pass
+            stdscr.refresh()
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                return None
+            if ch == curses.KEY_UP or ch == "k":
+                selected = (selected - 1) % len(names)
+            elif ch == curses.KEY_DOWN or ch == "j":
+                selected = (selected + 1) % len(names)
+            elif ch == curses.KEY_HOME:
+                selected = 0
+            elif ch == curses.KEY_END:
+                selected = len(names) - 1
+            elif ch == curses.KEY_PPAGE:
+                selected = max(0, selected - visible)
+            elif ch == curses.KEY_NPAGE:
+                selected = min(len(names) - 1, selected + visible)
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                return names[selected]
+            elif ch in ("\x1b", "q"):
+                return None
 
     def choose_saver(stdscr, current: str) -> str | None:
         names = list(SAVERS.keys())
@@ -452,6 +678,9 @@ def interactive_settings() -> int:
                 (f"DeepSeek dot size: {cfg.get('deepseek_dot_size', 4)} px", "deepseek_dot_size"),
                 (f"DeepSeek clock: {CLOCK_LABELS.get(cfg.get('deepseek_clock', 'off'), 'Off')}", "deepseek_clock"),
                 (f"DeepSeek holidays: {len(cfg.get('deepseek_holidays', []))} dates (Enter: refresh)", "deepseek_holidays"),
+                (f"DeepSeek API key: {'Set' if cfg.get('deepseek_api_key') else 'Not set'}", "deepseek_api_key"),
+                (f"DeepSeek persona: {persona_name(cfg.get('deepseek_persona', 'neutral'))}", "deepseek_persona"),
+                (f"DeepSeek reasoning: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}", "deepseek_thinking"),
                 ("Tetris controls (Enter: remap)", "tetris_keys"),
                 ("Preview now", "preview"),
                 ("Status", "status"),
@@ -507,6 +736,20 @@ def interactive_settings() -> int:
                     cfg["deepseek_clock"] = CLOCK_MODES[index]
                     appconfig.save_config(cfg)
                     message = f"DeepSeek clock: {CLOCK_LABELS[cfg['deepseek_clock']]}"
+                elif action == "deepseek_persona":
+                    current = cfg.get("deepseek_persona", "neutral")
+                    index = PERSONA_IDS.index(current) if current in PERSONA_IDS else 0
+                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(PERSONA_IDS)
+                    cfg["deepseek_persona"] = PERSONA_IDS[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek persona: {persona_name(cfg['deepseek_persona'])}"
+                elif action == "deepseek_thinking":
+                    current = cfg.get("deepseek_thinking", "off")
+                    index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
+                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(DEEPSEEK_THINKING_MODES)
+                    cfg["deepseek_thinking"] = DEEPSEEK_THINKING_MODES[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_thinking']]}"
             elif ch in ("\n", "\r", curses.KEY_ENTER):
                 if action == "quit":
                     return
@@ -564,6 +807,31 @@ def interactive_settings() -> int:
                         message = "Holiday refresh failed"
                     if errors:
                         message += " (some years unavailable)"
+                elif action == "deepseek_api_key":
+                    value = prompt_text(
+                        stdscr,
+                        f"DeepSeek API key ({'currently set' if cfg.get('deepseek_api_key') else 'not set'}):",
+                        mask=True,
+                    )
+                    if value is not None and value.strip():
+                        cfg["deepseek_api_key"] = value.strip()
+                        appconfig.save_config(cfg)
+                        message = "DeepSeek API key saved"
+                    elif value is not None:
+                        message = "DeepSeek API key unchanged"
+                elif action == "deepseek_persona":
+                    persona = choose_persona(stdscr, cfg.get("deepseek_persona", "neutral"))
+                    if persona:
+                        cfg["deepseek_persona"] = persona
+                        appconfig.save_config(cfg)
+                        message = f"DeepSeek persona: {persona_name(persona)}"
+                elif action == "deepseek_thinking":
+                    current = cfg.get("deepseek_thinking", "off")
+                    index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
+                    index = (index + 1) % len(DEEPSEEK_THINKING_MODES)
+                    cfg["deepseek_thinking"] = DEEPSEEK_THINKING_MODES[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_thinking']]}"
                 elif action == "tetris_keys":
                     message = remap_tetris_keys(stdscr, cfg) or "Tetris controls closed"
                     curses.curs_set(0)
@@ -594,6 +862,9 @@ def interactive_settings() -> int:
                         f" DeepSeek clock: {CLOCK_LABELS.get(cfg.get('deepseek_clock', 'off'), 'Off')}",
                         f" DeepSeek hols:  {len(cfg.get('deepseek_holidays', []))} dates",
                         f" DeepSeek now:   {deepseek_state(holidays=cfg.get('deepseek_holidays', []))[0]} (UTC)",
+                        f" DeepSeek key:   {'Set' if cfg.get('deepseek_api_key') else 'Not set'}",
+                        f" DeepSeek who:   {persona_name(cfg.get('deepseek_persona', 'neutral'))}",
+                        f" DeepSeek think: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}",
                     ]
                     pid = daemon_running()
                     lines.append(f" Daemon:         running (PID {pid})" if pid else " Daemon:         stopped")
