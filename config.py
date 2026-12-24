@@ -13,7 +13,18 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 from savers import SAVERS
+from deepseek_models import (
+    DEFAULT_WORKSPACE_MODEL,
+    MODEL_IDS,
+    normalize_model_id,
+)
 from deepseek_chat import DEFAULT_PERSONA, DEEPSEEK_THINKING_MODES, PERSONA_IDS
+
+WORKSPACE_CONFIRM_MODES = ("once", "every")
+WORKSPACE_CONFIRM_LABELS = {
+    "once": "Once per session",
+    "every": "Every edit",
+}
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "SystemScreensavers"
 CONFIG_PATH = CONFIG_DIR / "config.json"
@@ -23,6 +34,7 @@ LOG_PATH = STATE_DIR / "daemon.log"
 TYPING_STATS_PATH = STATE_DIR / "typing_stats.json"
 DEEPSEEK_CHAT_SESSIONS_PATH = STATE_DIR / "deepseek_chat_sessions.json"
 DEEPSEEK_CHAT_STATS_PATH = STATE_DIR / "deepseek_chat_stats.json"
+DEEPSEEK_WORKSPACE_STATE_PATH = STATE_DIR / "deepseek_workspace.json"
 
 AUTOSTART_PATH = (
     Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
@@ -76,6 +88,9 @@ DEFAULT_CONFIG = {
     "deepseek_api_key": "",
     "deepseek_persona": DEFAULT_PERSONA,
     "deepseek_thinking": "off",
+    "deepseek_workspace_model": DEFAULT_WORKSPACE_MODEL,
+    "deepseek_workspace_thinking": "off",
+    "deepseek_workspace_confirm": "once",
     **TETRIS_KEY_DEFAULTS,
 }
 
@@ -124,6 +139,28 @@ def load_config() -> dict:
     if thinking not in DEEPSEEK_THINKING_MODES:
         thinking = "off"
     cfg["deepseek_thinking"] = thinking
+    workspace_model = cfg.get("deepseek_workspace_model", DEFAULT_WORKSPACE_MODEL)
+    if workspace_model not in MODEL_IDS:
+        workspace_model = normalize_model_id(workspace_model)
+    cfg["deepseek_workspace_model"] = workspace_model
+    workspace_thinking = cfg.get("deepseek_workspace_thinking", "off")
+    workspace_thinking = (
+        workspace_thinking.strip().lower()
+        if isinstance(workspace_thinking, str)
+        else "off"
+    )
+    if workspace_thinking not in DEEPSEEK_THINKING_MODES:
+        workspace_thinking = "off"
+    cfg["deepseek_workspace_thinking"] = workspace_thinking
+    workspace_confirm = cfg.get("deepseek_workspace_confirm", "once")
+    workspace_confirm = (
+        workspace_confirm.strip().lower()
+        if isinstance(workspace_confirm, str)
+        else "once"
+    )
+    if workspace_confirm not in WORKSPACE_CONFIRM_MODES:
+        workspace_confirm = "once"
+    cfg["deepseek_workspace_confirm"] = workspace_confirm
     for key, default in TETRIS_KEY_DEFAULTS.items():
         cfg[key] = normalize_key_token(cfg.get(key, default), default)
     return cfg

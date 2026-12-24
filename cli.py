@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
@@ -22,6 +23,7 @@ import config as appconfig  # noqa: E402
 import holiday_sync  # noqa: E402
 from overlay import deepseek_state  # noqa: E402
 from savers import SAVERS  # noqa: E402
+from deepseek_models import MODEL_IDS, model_name  # noqa: E402
 from deepseek_chat import (  # noqa: E402
     DEEPSEEK_THINKING_LABELS,
     DEEPSEEK_THINKING_MODES,
@@ -136,6 +138,47 @@ def refresh_holidays(cfg: dict) -> tuple[int, int, list[str]]:
     return added, len(merged), errors
 
 
+def run_workspace(path: str | None = None) -> int:
+    """Launch the DeepSeek Workspace on demand, pausing the idle daemon."""
+    appconfig.ensure_runtime_dir()
+    lock_path = appconfig.RUNTIME_DIR / "workspace.lock"
+    try:
+        lock_fp = open(lock_path, "w", encoding="utf-8")
+    except OSError:
+        lock_fp = None
+    if lock_fp is not None:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock_fp.close()
+            return 0
+    daemon_was_running = daemon_running() is not None
+    if daemon_was_running:
+        stop_daemon(quiet=True)
+    cmd = [
+        sys.executable,
+        str(appconfig.SCREENSAVER_SCRIPT),
+        "--saver",
+        "deepseek_workspace",
+    ]
+    if path:
+        cmd += ["--workspace", path]
+    try:
+        return subprocess.call(cmd, cwd=str(PROJECT_DIR))
+    finally:
+        if daemon_was_running:
+            start_daemon(quiet=True)
+        if lock_fp is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                lock_fp.close()
+            except OSError:
+                pass
+
+
 def run_preview(saver_name: str | None = None) -> int:
     cfg = appconfig.load_config()
     name = saver_name or cfg["screensaver"]
@@ -173,6 +216,9 @@ def print_status() -> None:
     print(f"  DeepSeek key:   {'Set' if cfg.get('deepseek_api_key') else 'Not set'}")
     print(f"  DeepSeek who:   {persona_name(cfg.get('deepseek_persona', 'neutral'))}")
     print(f"  DeepSeek think: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}")
+    print(f"  Workspace model: {model_name(cfg.get('deepseek_workspace_model'))}")
+    print(f"  Workspace reason: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}")
+    print(f"  Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}")
     print(f"  Daemon:         running (PID {pid})" if pid else "  Daemon:         stopped")
     if pid and state.get("screensaver_active"):
         print("  Currently:      screensaver active")
@@ -681,6 +727,10 @@ def interactive_settings() -> int:
                 (f"DeepSeek API key: {'Set' if cfg.get('deepseek_api_key') else 'Not set'}", "deepseek_api_key"),
                 (f"DeepSeek persona: {persona_name(cfg.get('deepseek_persona', 'neutral'))}", "deepseek_persona"),
                 (f"DeepSeek reasoning: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}", "deepseek_thinking"),
+                (f"DeepSeek workspace model: {model_name(cfg.get('deepseek_workspace_model'))}", "deepseek_workspace_model"),
+                (f"DeepSeek workspace reasoning: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}", "deepseek_workspace_thinking"),
+                (f"DeepSeek workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}", "deepseek_workspace_confirm"),
+                ("Open DeepSeek Workspace (Ctrl+Alt+D)", "workspace"),
                 ("Tetris controls (Enter: remap)", "tetris_keys"),
                 ("Preview now", "preview"),
                 ("Status", "status"),
@@ -750,6 +800,28 @@ def interactive_settings() -> int:
                     cfg["deepseek_thinking"] = DEEPSEEK_THINKING_MODES[index]
                     appconfig.save_config(cfg)
                     message = f"DeepSeek reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_thinking']]}"
+                elif action == "deepseek_workspace_model":
+                    current = cfg.get("deepseek_workspace_model", MODEL_IDS[0])
+                    index = MODEL_IDS.index(current) if current in MODEL_IDS else 0
+                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(MODEL_IDS)
+                    cfg["deepseek_workspace_model"] = MODEL_IDS[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek workspace model: {model_name(cfg['deepseek_workspace_model'])}"
+                elif action == "deepseek_workspace_thinking":
+                    current = cfg.get("deepseek_workspace_thinking", "off")
+                    index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
+                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(DEEPSEEK_THINKING_MODES)
+                    cfg["deepseek_workspace_thinking"] = DEEPSEEK_THINKING_MODES[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek workspace reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_workspace_thinking']]}"
+                elif action == "deepseek_workspace_confirm":
+                    modes = list(appconfig.WORKSPACE_CONFIRM_MODES)
+                    current = cfg.get("deepseek_workspace_confirm", "once")
+                    index = modes.index(current) if current in modes else 0
+                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(modes)
+                    cfg["deepseek_workspace_confirm"] = modes[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS[cfg['deepseek_workspace_confirm']]}"
             elif ch in ("\n", "\r", curses.KEY_ENTER):
                 if action == "quit":
                     return
@@ -832,6 +904,41 @@ def interactive_settings() -> int:
                     cfg["deepseek_thinking"] = DEEPSEEK_THINKING_MODES[index]
                     appconfig.save_config(cfg)
                     message = f"DeepSeek reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_thinking']]}"
+                elif action == "deepseek_workspace_model":
+                    current = cfg.get("deepseek_workspace_model", MODEL_IDS[0])
+                    index = MODEL_IDS.index(current) if current in MODEL_IDS else 0
+                    index = (index + 1) % len(MODEL_IDS)
+                    cfg["deepseek_workspace_model"] = MODEL_IDS[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek workspace model: {model_name(cfg['deepseek_workspace_model'])}"
+                elif action == "deepseek_workspace_thinking":
+                    current = cfg.get("deepseek_workspace_thinking", "off")
+                    index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
+                    index = (index + 1) % len(DEEPSEEK_THINKING_MODES)
+                    cfg["deepseek_workspace_thinking"] = DEEPSEEK_THINKING_MODES[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek workspace reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_workspace_thinking']]}"
+                elif action == "deepseek_workspace_confirm":
+                    modes = list(appconfig.WORKSPACE_CONFIRM_MODES)
+                    current = cfg.get("deepseek_workspace_confirm", "once")
+                    index = modes.index(current) if current in modes else 0
+                    index = (index + 1) % len(modes)
+                    cfg["deepseek_workspace_confirm"] = modes[index]
+                    appconfig.save_config(cfg)
+                    message = f"DeepSeek workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS[cfg['deepseek_workspace_confirm']]}"
+                elif action == "workspace":
+                    curses.def_prog_mode()
+                    curses.endwin()
+                    try:
+                        run_workspace()
+                    except Exception as exc:
+                        message = f"Workspace failed: {exc}"
+                    else:
+                        message = "Workspace closed"
+                    curses.reset_prog_mode()
+                    curses.curs_set(0)
+                    stdscr.keypad(True)
+                    stdscr.clear()
                 elif action == "tetris_keys":
                     message = remap_tetris_keys(stdscr, cfg) or "Tetris controls closed"
                     curses.curs_set(0)
@@ -865,6 +972,9 @@ def interactive_settings() -> int:
                         f" DeepSeek key:   {'Set' if cfg.get('deepseek_api_key') else 'Not set'}",
                         f" DeepSeek who:   {persona_name(cfg.get('deepseek_persona', 'neutral'))}",
                         f" DeepSeek think: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}",
+                        f" Workspace model: {model_name(cfg.get('deepseek_workspace_model'))}",
+                        f" Workspace reason: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}",
+                        f" Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}",
                     ]
                     pid = daemon_running()
                     lines.append(f" Daemon:         running (PID {pid})" if pid else " Daemon:         stopped")
@@ -1031,6 +1141,12 @@ def main() -> int:
     p_preview = sub.add_parser("preview", help="run the screensaver now for testing")
     p_preview.add_argument("name", nargs="?")
     p_preview.set_defaults(func=lambda a: run_preview(a.name))
+
+    p_workspace = sub.add_parser(
+        "workspace", help="open the DeepSeek coding workspace on demand"
+    )
+    p_workspace.add_argument("path", nargs="?", help="optional start folder")
+    p_workspace.set_defaults(func=lambda a: run_workspace(a.path))
 
     p_start = sub.add_parser("start", help="start the idle daemon now")
     p_start.set_defaults(func=lambda a: (start_daemon(), 0)[1])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 
 SAVERS = {
     "retro_geometry": {
@@ -171,13 +172,25 @@ SAVERS = {
         "class": "DeepSeekChat",
         "interactive": True,
     },
+    "deepseek_workspace": {
+        "name": "DeepSeek Workspace",
+        "description": "Coding workspace with shell, agent chat, usage/cost, and history (Esc to exit)",
+        "module": "deepseek_workspace",
+        "class": "DeepSeekWorkspace",
+        "interactive": True,
+    },
 }
 
 
-def get_saver(name: str, width: int, height: int):
+def get_saver(name: str, width: int, height: int, **options):
     info = SAVERS.get(name) or SAVERS["retro_geometry"]
     module = importlib.import_module(f".{info['module']}", __name__)
     cls = getattr(module, info["class"])
+    if options:
+        params = inspect.signature(cls.__init__).parameters
+        accepted = {k: v for k, v in options.items() if k in params}
+        if accepted:
+            return cls(width, height, **accepted)
     return cls(width, height)
 
 

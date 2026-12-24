@@ -55,6 +55,79 @@ def format_utc_clock(now: datetime, mode: str) -> str:
     return now.strftime("%H:%M UTC")
 
 
+def draw_indicator_line(
+    screen,
+    right_x: int,
+    center_y: int,
+    font,
+    *,
+    show_dot: bool,
+    clock_mode: str,
+    dot_radius: int = 4,
+    holidays: Iterable[str] | None = None,
+    now: datetime | None = None,
+    min_x: int = 0,
+    gap: int = 8,
+    badge: bool = True,
+) -> int:
+    """Draw the status dot and/or UTC clock on a single line.
+
+    The ``[clock] [dot]`` cluster is right-aligned to end at ``right_x`` and
+    vertically centered on ``center_y``. Elements that would start left of
+    ``min_x`` are skipped (clock first, then the dot). Returns the left edge
+    of whatever was drawn (``right_x`` when nothing fit).
+    """
+    try:
+        import pygame
+    except Exception:
+        return right_x
+
+    if not show_dot and clock_mode not in ("24h", "12h"):
+        return right_x
+
+    now = now or datetime.now(timezone.utc)
+    _phase, color = deepseek_state(now, holidays)
+    dot_radius = max(1, int(dot_radius))
+    halo = dot_radius + 2
+    dot_w = halo * 2
+
+    label = None
+    pad_x = pad_y = 0
+    clock_w = 0
+    if clock_mode in ("24h", "12h") and font is not None:
+        text = format_utc_clock(now, clock_mode)
+        label = font.render(text, True, color)
+        if badge:
+            pad_x, pad_y = 6, 3
+        clock_w = label.get_width() + pad_x * 2
+
+    dot_fits = bool(show_dot) and (right_x - dot_w >= min_x)
+    clock_right = right_x - dot_w - gap if dot_fits else right_x
+    clock_fits = label is not None and (clock_right - clock_w >= min_x)
+
+    left = right_x
+    if clock_fits:
+        clock_x = clock_right - clock_w
+        if badge:
+            bg = pygame.Surface(
+                (clock_w, label.get_height() + pad_y * 2), pygame.SRCALPHA
+            )
+            bg.fill((0, 0, 0, 140))
+            screen.blit(bg, (clock_x, center_y - bg.get_height() // 2))
+        screen.blit(
+            label,
+            (clock_x + pad_x, center_y - label.get_height() // 2),
+        )
+        left = clock_x
+    if dot_fits:
+        dot_center = (right_x - halo, center_y)
+        # Dark halo keeps the status dot visible over bright savers.
+        pygame.draw.circle(screen, (0, 0, 0), dot_center, halo)
+        pygame.draw.circle(screen, color, dot_center, dot_radius)
+        left = min(left, right_x - dot_w)
+    return left
+
+
 class DeepSeekOverlay:
     """Draws the optional DeepSeek dot and/or clock in the top-right corner."""
 

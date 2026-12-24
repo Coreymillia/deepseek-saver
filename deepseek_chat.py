@@ -192,6 +192,8 @@ class GreetingResult:
     ok: bool
     message: str
     reply: str = ""
+    usage: dict | None = None
+    tool_calls: list[dict] | None = None
 
 
 def _extract_error_message(raw: bytes) -> str:
@@ -219,8 +221,52 @@ def _prepare_messages(history: list[dict]) -> list[dict]:
             continue
         role = turn.get("role")
         content = turn.get("content")
-        if role in ("user", "assistant") and isinstance(content, str) and content:
-            messages.append({"role": role, "content": content})
+        if role in ("user", "system"):
+            if isinstance(content, str) and content:
+                messages.append({"role": role, "content": content})
+        elif role == "assistant":
+            message: dict = {
+                "role": "assistant",
+                "content": content if isinstance(content, str) else "",
+            }
+            raw_calls = turn.get("tool_calls")
+            clean_calls = []
+            if isinstance(raw_calls, list):
+                for call in raw_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function")
+                    if not isinstance(function, dict):
+                        continue
+                    name = function.get("name")
+                    if not isinstance(name, str) or not name:
+                        continue
+                    arguments = function.get("arguments", "{}")
+                    if not isinstance(arguments, str):
+                        arguments = json.dumps(arguments)
+                    clean_calls.append(
+                        {
+                            "id": str(call.get("id", "") or ""),
+                            "type": call.get("type", "function")
+                            if isinstance(call.get("type"), str)
+                            else "function",
+                            "function": {"name": name, "arguments": arguments},
+                        }
+                    )
+            if clean_calls:
+                message["tool_calls"] = clean_calls
+            if message["content"] or message.get("tool_calls"):
+                messages.append(message)
+        elif role == "tool":
+            tool_call_id = turn.get("tool_call_id")
+            if isinstance(tool_call_id, str) and tool_call_id:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "content": content if isinstance(content, str) else "",
+                    }
+                )
     return messages
 
 
@@ -231,6 +277,7 @@ def _build_request_body(
     model: str,
     max_tokens: int,
     stream: bool = False,
+    tools: list[dict] | None = None,
 ) -> dict:
     body: dict = {
         "model": model,
@@ -242,6 +289,10 @@ def _build_request_body(
     }
     if stream:
         body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
     mode = (thinking or "off").strip().lower()
     if mode in ("", "off", "disabled"):
         body["thinking"] = {"type": "disabled"}
@@ -303,6 +354,9 @@ def _chat_completion(
 
     choices = payload.get("choices") if isinstance(payload, dict) else None
     reply = ""
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict):
+        usage = None
     if isinstance(choices, list) and choices:
         first = choices[0]
         if isinstance(first, dict):
@@ -316,9 +370,9 @@ def _chat_completion(
         error_text = "DeepSeek response did not contain reply text"
         if detail:
             error_text += f": {detail}"
-        return GreetingResult(False, error_text)
+        return GreetingResult(False, error_text, usage=usage)
 
-    return GreetingResult(True, "DeepSeek reply received.", reply)
+    return GreetingResult(True, "DeepSeek reply received.", reply, usage=usage)
 
 
 def request_greeting(
@@ -375,6 +429,7 @@ def stream_chat_request(
     model: str = DEEPSEEK_MODEL,
     max_tokens: int = DEEPSEEK_CHAT_MAX_TOKENS,
     cancel_check=None,
+    tools: list[dict] | None = None,
 ) -> GreetingResult:
     """Send a multi-turn chat history and stream reply text deltas."""
     key = (api_key or "").strip()
@@ -385,7 +440,7 @@ def stream_chat_request(
         return GreetingResult(False, "Chat message is empty.")
 
     body = _build_request_body(
-        persona, messages, thinking, model, max_tokens, stream=True
+        persona, messages, thinking, model, max_tokens, stream=True, tools=tools
     )
     request = urllib.request.Request(
         DEEPSEEK_ENDPOINT,
@@ -418,6 +473,8 @@ def stream_chat_request(
 
     reply_parts: list[str] = []
     error_message = ""
+    usage_data: dict | None = None
+    tool_calls_parts: dict[int, dict] = {}
     try:
         with response:
             while True:
@@ -445,6 +502,9 @@ def stream_chat_request(
                     continue
                 if not isinstance(payload, dict):
                     continue
+                usage = payload.get("usage")
+                if isinstance(usage, dict):
+                    usage_data = usage
                 error = payload.get("error")
                 if isinstance(error, dict):
                     detail = error.get("message")
@@ -470,6 +530,34 @@ def stream_chat_request(
                             on_delta(content)
                         except Exception:
                             pass
+                tool_calls_delta = delta.get("tool_calls")
+                if isinstance(tool_calls_delta, list):
+                    for tc in tool_calls_delta:
+                        if not isinstance(tc, dict):
+                            continue
+                        idx = tc.get("index")
+                        if not isinstance(idx, int):
+                            idx = len(tool_calls_parts)
+                        slot = tool_calls_parts.get(idx)
+                        if slot is None:
+                            slot = {
+                                "id": "",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            }
+                            tool_calls_parts[idx] = slot
+                        if isinstance(tc.get("id"), str) and tc.get("id"):
+                            slot["id"] = tc["id"]
+                        if isinstance(tc.get("type"), str) and tc.get("type"):
+                            slot["type"] = tc["type"]
+                        fn = tc.get("function")
+                        if isinstance(fn, dict):
+                            name = fn.get("name")
+                            if isinstance(name, str) and name:
+                                slot["function"]["name"] = name
+                            args_delta = fn.get("arguments")
+                            if isinstance(args_delta, str) and args_delta:
+                                slot["function"]["arguments"] += args_delta
     except Exception as exc:  # noqa: BLE001 - read errors vary
         partial = "".join(reply_parts)
         if error_message:
@@ -479,8 +567,24 @@ def stream_chat_request(
         )
 
     reply = "".join(reply_parts)
+    tool_calls = []
+    for idx in sorted(tool_calls_parts):
+        call = tool_calls_parts[idx]
+        if not call.get("id"):
+            call["id"] = f"call_{idx}"
+        if call.get("function", {}).get("name"):
+            tool_calls.append(call)
+    tool_calls_list = tool_calls or None
     if error_message:
-        return GreetingResult(False, error_message, reply)
-    if not reply.strip():
-        return GreetingResult(False, "DeepSeek response did not contain reply text")
-    return GreetingResult(True, "DeepSeek reply received.", reply.strip())
+        return GreetingResult(False, error_message, reply, usage=usage_data)
+    if not reply.strip() and not tool_calls_list:
+        return GreetingResult(
+            False, "DeepSeek response did not contain reply text", usage=usage_data
+        )
+    return GreetingResult(
+        True,
+        "DeepSeek reply received.",
+        reply.strip(),
+        usage=usage_data,
+        tool_calls=tool_calls_list,
+    )

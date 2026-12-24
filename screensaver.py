@@ -39,7 +39,7 @@ def _prepare_environment() -> None:
         os.environ.setdefault("SDL_VIDEODRIVER", "x11")
 
 
-def run(saver_name: str) -> int:
+def run(saver_name: str, workspace: str | None = None) -> int:
     _prepare_environment()
 
     try:
@@ -58,6 +58,7 @@ def run(saver_name: str) -> int:
     signal.signal(signal.SIGINT, _handle_stop)
 
     screen = None
+    saver = None
     try:
         try:
             sizes = pygame.display.get_desktop_sizes()
@@ -69,21 +70,23 @@ def run(saver_name: str) -> int:
         screen = pygame.display.set_mode((width, height), pygame.FULLSCREEN)
         pygame.mouse.set_visible(False)
 
-        saver = get_saver(saver_name, width, height)
+        saver = get_saver(saver_name, width, height, workspace=workspace)
         interactive = bool(getattr(saver, "interactive", False))
         if interactive:
             # Interactive savers only exit via their own handler and may
             # request a hidden cursor (e.g. text-only savers).
             pygame.mouse.set_visible(bool(getattr(saver, "show_cursor", True)))
         cfg = appconfig.load_config()
-        deepseek_overlay = DeepSeekOverlay(
-            width,
-            height,
-            show_dot=cfg.get("deepseek_dot", False),
-            clock_mode=cfg.get("deepseek_clock", "off"),
-            holidays=cfg.get("deepseek_holidays", []),
-            dot_radius=cfg.get("deepseek_dot_size", 4),
-        )
+        deepseek_overlay = None
+        if not getattr(saver, "handles_own_overlay", False):
+            deepseek_overlay = DeepSeekOverlay(
+                width,
+                height,
+                show_dot=cfg.get("deepseek_dot", False),
+                clock_mode=cfg.get("deepseek_clock", "off"),
+                holidays=cfg.get("deepseek_holidays", []),
+                dot_radius=cfg.get("deepseek_dot_size", 4),
+            )
         clock = pygame.time.Clock()
 
         while _running:
@@ -114,10 +117,16 @@ def run(saver_name: str) -> int:
 
             saver.update()
             saver.draw(screen)
-            deepseek_overlay.draw(screen)
+            if deepseek_overlay is not None:
+                deepseek_overlay.draw(screen)
             pygame.display.flip()
             clock.tick(30)
     finally:
+        try:
+            if saver is not None and hasattr(saver, "shutdown"):
+                saver.shutdown()
+        except Exception:
+            pass
         try:
             if screen is not None:
                 screen.fill((0, 0, 0))
@@ -143,8 +152,13 @@ def main() -> int:
         default="retro_geometry",
         help="screensaver design name (default: retro_geometry)",
     )
+    parser.add_argument(
+        "--workspace",
+        default=None,
+        help="optional start folder for the DeepSeek Workspace mode",
+    )
     args = parser.parse_args()
-    return run(args.saver)
+    return run(args.saver, workspace=args.workspace)
 
 
 if __name__ == "__main__":
