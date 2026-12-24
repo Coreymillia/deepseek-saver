@@ -13,18 +13,27 @@ import math
 import sys
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 
 import pygame
 
 import chat_sessions
 import config as appconfig
 from deepseek_chat import (
+    GREETING_PROMPT,
     GreetingResult,
     get_persona,
     request_greeting,
     stream_chat_request,
 )
+from deepseek_models import (
+    compute_cost,
+    estimate_usage,
+    format_tokens,
+    get_model,
+    normalize_usage,
+)
+from overlay import is_deepseek_peak
 
 ACCENT = (0, 191, 255)
 TEXT = (236, 242, 255)
@@ -60,6 +69,10 @@ class DeepSeekChat:
         self.persona = get_persona(cfg.get("deepseek_persona", "neutral"))
         self.api_key = cfg.get("deepseek_api_key", "")
         self.thinking = cfg.get("deepseek_thinking", "off")
+        self.holidays = set(cfg.get("deepseek_holidays", []))
+        self._request_system_prompt = self.persona.get("prompt", "")
+        self._request_history: list[dict] = []
+        self._request_off_peak = False
 
         self._started = time.monotonic()
         self.time = 0.0
@@ -74,7 +87,7 @@ class DeepSeekChat:
         self.busy = False
         self.state = "unconfigured" if not self.api_key else "chat"
 
-        self._fonts: dict[tuple[int, bool, bool], object] = {}
+        self._fonts: dict[tuple[int, bool, bool, bool], object] = {}
         self.bg = self._build_background()
 
         margin_x = int(self.width * 0.05)
@@ -92,6 +105,7 @@ class DeepSeekChat:
         self.title_font = self._font(max(17, int(self.unit * 0.055)), bold=True)
         self.hint_big_font = self._font(max(10, int(self.unit * 0.029)), bold=False)
         self.stat_font = self._font(max(11, int(self.unit * 0.030)), bold=True)
+        self.token_font = self._font(max(9, int(self.unit * 0.023)), mono=True)
 
         self.line_h = int(
             (self.msg_font.get_linesize() if self.msg_font else 20) * 1.18
@@ -105,7 +119,12 @@ class DeepSeekChat:
         self.chip_gap = max(6, int(8 * self.scale))
         self.chip_h = max(22, int(self.unit * 0.052))
         self.chips_top = top + header_h + self.chip_gap
-        line_y = self.chips_top + self.chip_h + max(6, int(8 * self.scale))
+        self.usage_top = self.chips_top + self.chip_h + max(4, int(6 * self.scale))
+        self.usage_h = (
+            self.token_font.get_height() if self.token_font else 12
+        )
+        line_y = self.usage_top + self.usage_h + max(6, int(8 * self.scale))
+        self.header_line_y = line_y
         self.header_bottom = line_y + max(8, int(10 * self.scale))
 
         button_h = max(24, min(36, header_h + 4))
@@ -324,15 +343,18 @@ class DeepSeekChat:
             pygame.draw.rect(bg, color, pygame.Rect(0, y0, self.width, y1 - y0))
         return bg
 
-    def _font(self, size: int, bold: bool = False, serif: bool = False):
-        key = (size, bold, serif)
+    def _font(
+        self, size: int, bold: bool = False, serif: bool = False, mono: bool = False
+    ):
+        key = (size, bold, serif, mono)
         font = self._fonts.get(key)
         if font is None:
-            families = (
-                "dejavuserif,georgia,timesnewroman"
-                if serif
-                else "dejavusans,arial,helvetica"
-            )
+            if mono:
+                families = "dejavusansmono,liberationmono,monospace"
+            elif serif:
+                families = "dejavuserif,georgia,timesnewroman"
+            else:
+                families = "dejavusans,arial,helvetica"
             try:
                 font = pygame.font.SysFont(families, size, bold=bold)
             except Exception:
@@ -431,6 +453,13 @@ class DeepSeekChat:
         self.busy = False
 
     def _start_request(self, kind: str, fn) -> None:
+        self._request_system_prompt = self.persona.get("prompt", "")
+        self._request_history = [
+            {"role": "user", "content": GREETING_PROMPT}
+        ] if kind == "greeting" else []
+        self._request_off_peak = not is_deepseek_peak(
+            datetime.now(timezone.utc), self.holidays
+        )
         with self._lock:
             self._request_seq += 1
             seq = self._request_seq
@@ -465,6 +494,11 @@ class DeepSeekChat:
             return seq != self._request_seq
 
     def _start_stream_request(self, history: list[dict]) -> None:
+        self._request_system_prompt = self.persona.get("prompt", "")
+        self._request_history = [dict(turn) for turn in history]
+        self._request_off_peak = not is_deepseek_peak(
+            datetime.now(timezone.utc), self.holidays
+        )
         with self._lock:
             self._request_seq += 1
             seq = self._request_seq
@@ -511,6 +545,36 @@ class DeepSeekChat:
             self._persist_stream_partial(buffer)
             self._last_stream_save = now
 
+    def _record_usage(self, result: GreetingResult, reply_text: str) -> None:
+        if result.usage is None and not result.ok:
+            return
+        usage = result.usage
+        if not isinstance(usage, dict):
+            usage = estimate_usage(
+                self._request_system_prompt, self._request_history, reply_text
+            )
+        tokens = normalize_usage(usage)
+        cost = compute_cost("deepseek-flash", usage, self._request_off_peak)
+        if self.session is not None:
+            totals = self.session.setdefault(
+                "usage",
+                {"input": 0, "output": 0, "cache_read": 0, "total": 0},
+            )
+            for key in ("input", "output", "cache_read", "total"):
+                try:
+                    totals[key] = max(0, int(totals.get(key, 0) or 0)) + tokens[key]
+                except (KeyError, TypeError, ValueError):
+                    pass
+            try:
+                self.session["cost"] = max(
+                    0.0, float(self.session.get("cost", 0.0) or 0.0)
+                ) + cost
+            except (TypeError, ValueError):
+                self.session["cost"] = cost
+            self.session["context_tokens"] = tokens["total"]
+            self.session["updated"] = time.time()
+            chat_sessions.save_store(self.store)
+
     def _finish_stream(self, result: GreetingResult) -> None:
         result_text = (result.reply or "").strip()
         streamed = self._stream_text.strip()
@@ -523,6 +587,7 @@ class DeepSeekChat:
                 self._stream_msg.pop("_streaming", None)
                 self._layout_message(self._stream_msg)
                 self._persist_stream_partial(final_text)
+            self._record_usage(result, final_text)
         else:
             message = result.message or "DeepSeek response did not contain reply text"
             if streamed:
@@ -539,6 +604,8 @@ class DeepSeekChat:
                 except ValueError:
                     pass
             self._add_message("error", message)
+            if result.usage is not None:
+                self._record_usage(result, streamed)
             print(f"DeepSeek Chat: {message}", file=sys.stderr)
         self._reset_stream_state()
 
@@ -825,9 +892,12 @@ class DeepSeekChat:
             return
         if result.ok and result.reply.strip():
             self._add_message("assistant", result.reply.strip())
+            self._record_usage(result, result.reply.strip())
         else:
             message = result.message or "DeepSeek request failed."
             self._add_message("error", message)
+            if result.usage is not None:
+                self._record_usage(result, result.reply or "")
             print(f"DeepSeek Chat: {message}", file=sys.stderr)
 
     # --- drawing ---
@@ -988,13 +1058,57 @@ class DeepSeekChat:
                 y = self.chips_top + (self.chip_h - rendered.get_height()) // 2
                 surface.blit(rendered, (hint_x, y))
 
-        line_y = self.chips_top + self.chip_h + max(6, int(8 * self.scale))
+        if self.token_font is not None:
+            usage = self.session.get("usage", {}) if self.session else {}
+            cost_value = 0.0
+            try:
+                cost_value = float(self.session.get("cost", 0.0) or 0.0) if self.session else 0.0
+            except (TypeError, ValueError):
+                cost_value = 0.0
+            usage_text = (
+                f"IN {format_tokens(usage.get('input', 0))}  "
+                f"OUT {format_tokens(usage.get('output', 0))}  "
+                f"CACHE {format_tokens(usage.get('cache_read', 0))}  "
+                f"TOTAL {format_tokens(usage.get('total', 0))}  "
+                f"COST ${cost_value:.4f}"
+            )
+            usage_surf = self.token_font.render(usage_text, True, DIM)
+            surface.blit(usage_surf, (self.margin_x, self.usage_top))
+            model = get_model("deepseek-flash")
+            try:
+                context_tokens = int(self.session.get("context_tokens", 0) or 0) if self.session else 0
+            except (TypeError, ValueError):
+                context_tokens = 0
+            context_window = int(model.get("context_window", 1_000_000))
+            pct = (
+                context_tokens / context_window * 100.0
+                if context_window
+                else 0.0
+            )
+            pct_text = f"{pct:.1f}%" if pct < 10 else f"{pct:.0f}%"
+            ctx_text = (
+                f"CTX {format_tokens(context_tokens)}/"
+                f"{format_tokens(context_window)} ({pct_text})"
+            )
+            ctx_surf = self.token_font.render(ctx_text, True, DIM)
+            if (
+                self.width - self.margin_x - ctx_surf.get_width()
+                > self.margin_x + usage_surf.get_width() + 12
+            ):
+                surface.blit(
+                    ctx_surf,
+                    (
+                        self.width - self.margin_x - ctx_surf.get_width(),
+                        self.usage_top,
+                    ),
+                )
+
         pygame.draw.rect(
             surface,
             LINE,
             pygame.Rect(
                 self.margin_x,
-                line_y,
+                self.header_line_y,
                 self.width - self.margin_x * 2,
                 max(1, int(2 * self.scale)),
             ),

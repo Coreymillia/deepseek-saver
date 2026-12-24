@@ -72,6 +72,24 @@ SAVERS = {
         "module": "julia_set",
         "class": "JuliaSet",
     },
+    "ribbon_wave_fine": {
+        "name": "Ribbon Wave (Fine)",
+        "description": "Dense bundle of thin cool-toned sine ribbons drifting across the screen",
+        "module": "ribbon_wave",
+        "class": "RibbonWaveFine",
+    },
+    "ribbon_wave_bold": {
+        "name": "Ribbon Wave (Bold)",
+        "description": "A few wide warm-toned ribbons with big amplitude and bold shading",
+        "module": "ribbon_wave",
+        "class": "RibbonWaveBold",
+    },
+    "ribbon_wave_rainbow": {
+        "name": "Ribbon Wave (Rainbow)",
+        "description": "Medium sine ribbons cycling smoothly through the full color spectrum",
+        "module": "ribbon_wave",
+        "class": "RibbonWaveRainbow",
+    },
     "fireworks_classic": {
         "name": "Classic Fireworks",
         "description": "Traditional rockets bursting into peonies, rings, willows, and palms",

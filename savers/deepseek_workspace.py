@@ -12,6 +12,7 @@ A full-screen, terminal-style workspace with:
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 import shutil
@@ -50,6 +51,22 @@ ACCENT = (0, 191, 255)
 TEXT = (236, 242, 255)
 DIM = (138, 154, 190)
 OUTPUT_TEXT = (178, 192, 222)
+NARRATION_TEXT = (112, 130, 168)
+USER_BG = (18, 28, 54)
+USER_BORDER = (40, 64, 106)
+TOOL_CALL_BG = (16, 32, 32)
+TOOL_CALL_BORDER = (38, 84, 78)
+TOOL_RESULT_BG = (14, 22, 30)
+TOOL_RESULT_BORDER = (36, 58, 78)
+SHELL_CMD_BG = (28, 24, 16)
+SHELL_CMD_BORDER = (88, 70, 34)
+SHELL_OUT_BG = (13, 18, 28)
+ERROR_BG = (42, 18, 24)
+ERROR_BORDER = (120, 46, 58)
+DIFF_DEL_BG = (68, 26, 34)
+DIFF_DEL_FG = (255, 176, 186)
+DIFF_ADD_BG = (22, 56, 38)
+DIFF_ADD_FG = (158, 238, 180)
 LINE = (52, 72, 112)
 INPUT_BG = (12, 18, 36)
 PANEL_BG = (12, 18, 36)
@@ -120,6 +137,10 @@ class DeepSeekWorkspace:
         self._pending_tool_index = 0
         self._tool_result = None
         self._tool_running = False
+        self._tool_running_name = ""
+        self._follow_bottom = False
+        self._agent_done = False
+        self._agent_done_text = "Done"
         self._confirm = None
         self._confirm_allow_rect = pygame.Rect(0, 0, 0, 0)
         self._confirm_deny_rect = pygame.Rect(0, 0, 0, 0)
@@ -151,6 +172,7 @@ class DeepSeekWorkspace:
 
         mono_size = max(12, int(self.unit * 0.034))
         self.mono = self._font(mono_size, mono=True)
+        self.mono_italic = self._font(mono_size, mono=True, italic=True)
         self.mono_small = self._font(max(9, int(self.unit * 0.023)), mono=True)
         self.header_font = self._font(max(14, int(self.unit * 0.045)), bold=True)
         self.button_font = self._font(max(9, int(self.unit * 0.024)), bold=True)
@@ -254,8 +276,10 @@ class DeepSeekWorkspace:
             pygame.draw.rect(bg, color, pygame.Rect(0, y0, self.width, y1 - y0))
         return bg
 
-    def _font(self, size: int, bold: bool = False, mono: bool = False):
-        key = (size, bold, mono)
+    def _font(
+        self, size: int, bold: bool = False, mono: bool = False, italic: bool = False
+    ):
+        key = (size, bold, mono, italic)
         font = self._fonts.get(key)
         if font is None:
             families = (
@@ -264,7 +288,9 @@ class DeepSeekWorkspace:
                 else "dejavusans,arial,helvetica"
             )
             try:
-                font = pygame.font.SysFont(families, size, bold=bold)
+                font = pygame.font.SysFont(
+                    families, size, bold=bold, italic=italic
+                )
             except Exception:
                 try:
                     font = pygame.font.Font(None, size)
@@ -394,7 +420,8 @@ class DeepSeekWorkspace:
         return max(30, int(self.line_h * 2))
 
     def _block_height(self, block: dict) -> int:
-        return max(1, len(block["lines"])) * self.line_h
+        pad_y = int(block.get("pad_y", 0) or 0)
+        return max(1, len(block["lines"])) * self.line_h + pad_y * 2
 
     def _content_height(self, blocks: list[dict] | None = None) -> int:
         if blocks is None:
@@ -422,6 +449,10 @@ class DeepSeekWorkspace:
             anchor_y = self._message_y(blocks, self._scroll_anchor_msg)
             if anchor_y is not None:
                 return max(0.0, anchor_y - self._anchor_screen_y)
+        if self._follow_bottom:
+            return float(
+                max(0, self._content_height(blocks) - self._view_height())
+            )
         return self.scroll_offset
 
     def _scroll_limit(self, blocks: list[dict]) -> float:
@@ -444,6 +475,7 @@ class DeepSeekWorkspace:
         self._scroll_anchor_msg = None
         self._anchor_screen_y = 0.0
         self._min_scroll_max = 0.0
+        self._follow_bottom = bool(to_bottom)
         self.scroll_offset = float(self._max_scroll()) if to_bottom else 0.0
 
     def _scroll_by(self, delta: int) -> None:
@@ -451,12 +483,21 @@ class DeepSeekWorkspace:
         current = self._resolve_scroll_offset(blocks)
         self._scroll_anchor_msg = None
         self._anchor_screen_y = 0.0
+        normal_max = float(
+            max(0, self._content_height(blocks) - self._view_height())
+        )
+        if normal_max <= 0:
+            self.scroll_offset = 0.0
+            return
         limit = self._scroll_limit(blocks)
-        self.scroll_offset = max(0.0, min(limit, current - float(delta)))
+        new_offset = max(0.0, min(limit, current - float(delta)))
+        self.scroll_offset = new_offset
+        self._follow_bottom = new_offset >= normal_max - 1.0
 
     def _scroll_to_top(self) -> None:
         self._scroll_anchor_msg = None
         self._anchor_screen_y = 0.0
+        self._follow_bottom = False
         self.scroll_offset = 0.0
 
     def _scroll_to_bottom(self) -> None:
@@ -464,6 +505,7 @@ class DeepSeekWorkspace:
         self._scroll_anchor_msg = None
         self._anchor_screen_y = 0.0
         self._min_scroll_max = 0.0
+        self._follow_bottom = True
         self.scroll_offset = float(
             max(0, self._content_height(blocks) - self._view_height())
         )
@@ -512,7 +554,9 @@ class DeepSeekWorkspace:
         self._pending_tool_index = 0
         self._confirm = None
         self._tool_running = False
+        self._tool_running_name = ""
         self._agent_turns = 0
+        self._agent_done = False
         self.busy = False
 
     def _workspace_context_prompt(self) -> str:
@@ -696,7 +740,12 @@ class DeepSeekWorkspace:
             self.busy = False
             self._pending_tool_calls = []
             self._pending_tool_index = 0
-            self._add_message("error", "Stopped after 12 agent turns.")
+            self._agent_done = False
+            self._add_message(
+                "system",
+                "Done — stopped after 12 tool rounds without a final answer.",
+            )
+            self._notice_message("Done (12 tool-round limit reached)")
             return
         self._agent_turns += 1
         history = self._api_history()
@@ -708,17 +757,22 @@ class DeepSeekWorkspace:
         final_text = result_text or streamed
         tool_calls = result.tool_calls if isinstance(result.tool_calls, list) else []
         if result.ok and (final_text or tool_calls):
-            self._finalize_assistant_message(final_text, tool_calls)
+            finalized_msg = self._finalize_assistant_message(final_text, tool_calls)
             self._record_usage(result, final_text)
             self._reset_stream_state()
             if tool_calls:
                 self._pending_tool_calls = list(tool_calls)
                 self._pending_tool_index = 0
+                self._agent_done = False
                 self._process_next_tool_call()
             else:
                 self.busy = False
                 self._pending_tool_calls = []
                 self._pending_tool_index = 0
+                self._agent_done = True
+                self._agent_done_text = "Done"
+                self._maybe_stop_at_final_answer(finalized_msg)
+                self._notice_message("Done")
             return
 
         message = result.message or "DeepSeek response did not contain reply text"
@@ -737,6 +791,35 @@ class DeepSeekWorkspace:
         self.busy = False
         self._pending_tool_calls = []
         self._pending_tool_index = 0
+        self._agent_done = False
+
+    def _maybe_stop_at_final_answer(self, msg: dict | None) -> None:
+        if msg is None or not self._follow_bottom:
+            return
+        blocks = self._build_blocks()
+        normal_max = float(
+            max(0, self._content_height(blocks) - self._view_height())
+        )
+        final_y = self._message_y(blocks, msg)
+        if final_y is not None and final_y < normal_max - 1.0:
+            self._scroll_anchor_msg = None
+            self._anchor_screen_y = 0.0
+            self._follow_bottom = False
+            self.scroll_offset = max(0.0, final_y)
+
+    def _working_indicator(self) -> tuple[str, str] | None:
+        if self._confirm is not None:
+            return ("Waiting for confirmation...", DIM)
+        if self.busy:
+            if self._tool_running:
+                name = self._tool_running_name or "tool"
+                return (f"Running {name}...", ACCENT)
+            if self._stream_text or self._stream_buffer:
+                return ("Receiving response...", ACCENT)
+            return ("DeepSeek is thinking...", ACCENT)
+        if self._shell_running:
+            return ("Running command...", GOLD)
+        return None
 
     def _append_tool_result(self, call_id: str, name: str, content: str) -> None:
         if not isinstance(content, str) or not content:
@@ -792,6 +875,7 @@ class DeepSeekWorkspace:
 
     def _start_tool_execution(self, call_id: str, name: str, args: dict) -> None:
         self._tool_running = True
+        self._tool_running_name = name
         workspace = self.workspace
         with self._lock:
             token = self._request_seq
@@ -859,7 +943,11 @@ class DeepSeekWorkspace:
         self.messages.append(out_msg)
         self._shell_output_msg = out_msg
         self._shell_output_chars = 0
-        self._anchor_to_message_top(shell_msg)
+        self._scroll_anchor_msg = None
+        self._anchor_screen_y = 0.0
+        self._min_scroll_max = 0.0
+        self._follow_bottom = True
+        self._agent_done = False
         with self._shell_lock:
             self._shell_pending_lines = []
             self._shell_done = None
@@ -1373,6 +1461,7 @@ class DeepSeekWorkspace:
             self.entry = workspace_store.reset_entry(self.store, self.workspace)
             self.messages = []
             self.input_text = ""
+            self._agent_done = False
             self._reset_scroll(False)
             self._notice_message("Started a new session")
             return True
@@ -1471,8 +1560,12 @@ class DeepSeekWorkspace:
             return
         self.input_text = ""
         self._record_history(text)
-        user_msg = self._add_message("user", text)
-        self._anchor_to_message_top(user_msg)
+        self._add_message("user", text)
+        self._scroll_anchor_msg = None
+        self._anchor_screen_y = 0.0
+        self._min_scroll_max = 0.0
+        self._follow_bottom = True
+        self._agent_done = False
         self._agent_turns = 0
         self._pending_tool_calls = []
         self._pending_tool_index = 0
@@ -1633,6 +1726,7 @@ class DeepSeekWorkspace:
                 self._handle_agent_result(result)
         if tool_item is not None:
             self._tool_running = False
+            self._tool_running_name = ""
             call_id, name, content = tool_item
             self._append_tool_result(call_id, name, content)
             self._pending_tool_index += 1
@@ -1729,19 +1823,25 @@ class DeepSeekWorkspace:
 
     def _block_style(self, role: str):
         if role == "user":
-            return "›", ACCENT, TEXT
+            return "›", ACCENT, (244, 247, 255)
         if role == "assistant" or role == "streaming":
-            return "◆", ACCENT, TEXT
+            return "◆", ACCENT, (246, 249, 255)
+        if role == "narration":
+            return "◆", DIM, NARRATION_TEXT
         if role == "shell":
-            return "$", GOLD, TEXT
+            return "$", GOLD, (248, 240, 214)
         if role == "output":
             return " ", DIM, OUTPUT_TEXT
         if role == "error":
             return "!", ERROR_TEXT, ERROR_TEXT
         if role == "tool_call":
-            return "→", GOLD, TEXT
+            return "→", GOLD, (206, 224, 240)
         if role == "tool":
             return "←", DIM, OUTPUT_TEXT
+        if role == "working":
+            return " ", ACCENT, DIM
+        if role == "done":
+            return "✓", (126, 220, 160), (150, 196, 166)
         return "·", DIM, DIM
 
     def _tool_display_content(self, content: str) -> str:
@@ -1758,23 +1858,93 @@ class DeepSeekWorkspace:
             return shown
         return content
 
+    def _tool_diff_lines(self, name: str, args: dict) -> list[tuple[str, dict]]:
+        if not isinstance(args, dict):
+            return []
+        if name == "edit_file":
+            old_text = args.get("old_text")
+            new_text = args.get("new_text")
+            if not isinstance(old_text, str) or not isinstance(new_text, str):
+                return []
+            diff = list(
+                difflib.unified_diff(
+                    old_text.splitlines(),
+                    new_text.splitlines(),
+                    lineterm="",
+                    n=2,
+                )
+            )
+            out: list[tuple[str, dict]] = []
+            for line in diff:
+                if line.startswith("---") or line.startswith("+++"):
+                    continue
+                if line.startswith("@@"):
+                    out.append((line, {"fg": DIM}))
+                elif line.startswith("-"):
+                    out.append((line, {"fg": DIFF_DEL_FG, "bg": DIFF_DEL_BG}))
+                elif line.startswith("+"):
+                    out.append((line, {"fg": DIFF_ADD_FG, "bg": DIFF_ADD_BG}))
+                else:
+                    out.append((line, {"fg": DIM}))
+                if len(out) >= 18:
+                    out.append(("… (diff truncated in view)", {"fg": DIM}))
+                    break
+            return out
+        if name == "write_file":
+            content = args.get("content")
+            if not isinstance(content, str):
+                return []
+            content_lines = content.splitlines()
+            if not content_lines:
+                return [("+ (empty file)", {"fg": DIFF_ADD_FG, "bg": DIFF_ADD_BG})]
+            out = [
+                ("+ " + line, {"fg": DIFF_ADD_FG, "bg": DIFF_ADD_BG})
+                for line in content_lines[:12]
+            ]
+            if len(content_lines) > 12:
+                out.append(
+                    (
+                        f"… ({len(content_lines) - 12} more added lines)",
+                        {"fg": DIM},
+                    )
+                )
+            return out
+        return []
+
     def _build_blocks(self) -> list[dict]:
         blocks: list[dict] = []
+        tool_results = {}
+        for msg in self.messages:
+            if msg.get("role") == "tool" and isinstance(msg.get("tool_call_id"), str):
+                tool_results[msg["tool_call_id"]] = msg
+
+        pad_panel = max(2, int(5 * self.scale))
         for msg in self.messages:
             role = msg.get("role", "assistant")
             if role == "assistant":
-                display_role = "streaming" if msg.get("_streaming") else "assistant"
-                content = msg.get("content", "")
-                if content.strip() or msg.get("_streaming"):
-                    blocks.append(
-                        {
-                            "msg": msg,
-                            "lines": msg.get("_lines") or [""],
-                            "role": display_role,
-                        }
-                    )
                 tool_calls = msg.get("tool_calls")
-                if isinstance(tool_calls, list):
+                has_tool_calls = isinstance(tool_calls, list) and bool(tool_calls)
+                content = msg.get("content", "")
+                streaming = bool(msg.get("_streaming"))
+                if content.strip() or streaming:
+                    if has_tool_calls and content.strip():
+                        blocks.append(
+                            {
+                                "msg": msg,
+                                "lines": msg.get("_lines") or [""],
+                                "role": "narration",
+                                "italic": True,
+                            }
+                        )
+                    else:
+                        blocks.append(
+                            {
+                                "msg": msg,
+                                "lines": msg.get("_lines") or [""],
+                                "role": "streaming" if streaming else "assistant",
+                            }
+                        )
+                if has_tool_calls:
                     for call in tool_calls:
                         if not isinstance(call, dict):
                             continue
@@ -1793,13 +1963,36 @@ class DeepSeekWorkspace:
                         )
                         if args is None:
                             summary = f"{name}(invalid arguments)"
+                            args = {}
                         else:
                             summary = workspace_tools.summarize_tool_call(name, args)
+                        lines = [summary]
+                        line_styles = [{"fg": (206, 224, 240)}]
+                        result_msg = tool_results.get(str(call.get("id", "")))
+                        result_content = (
+                            result_msg.get("content", "")
+                            if isinstance(result_msg, dict)
+                            else ""
+                        )
+                        success = isinstance(result_content, str) and (
+                            result_content.startswith("Wrote ")
+                            or result_content.startswith("Edited ")
+                        )
+                        if result_msg is None or success:
+                            diff_lines = self._tool_diff_lines(name, args)
+                            if diff_lines:
+                                for text, style in diff_lines:
+                                    lines.append(text)
+                                    line_styles.append(style)
                         blocks.append(
                             {
                                 "msg": msg,
-                                "lines": self._wrap_terminal(summary),
+                                "lines": lines,
                                 "role": "tool_call",
+                                "pad_y": pad_panel,
+                                "bg": TOOL_CALL_BG,
+                                "border": TOOL_CALL_BORDER,
+                                "line_styles": line_styles,
                             }
                         )
             elif role == "tool":
@@ -1811,6 +2004,52 @@ class DeepSeekWorkspace:
                         "msg": msg,
                         "lines": self._wrap_terminal(display),
                         "role": "tool",
+                        "pad_y": pad_panel,
+                        "bg": TOOL_RESULT_BG,
+                        "border": TOOL_RESULT_BORDER,
+                    }
+                )
+            elif role == "user":
+                blocks.append(
+                    {
+                        "msg": msg,
+                        "lines": msg.get("_lines") or [""],
+                        "role": "user",
+                        "pad_y": pad_panel,
+                        "bg": USER_BG,
+                        "border": USER_BORDER,
+                    }
+                )
+            elif role == "shell":
+                blocks.append(
+                    {
+                        "msg": msg,
+                        "lines": msg.get("_lines") or [""],
+                        "role": "shell",
+                        "pad_y": pad_panel,
+                        "bg": SHELL_CMD_BG,
+                        "border": SHELL_CMD_BORDER,
+                    }
+                )
+            elif role == "output":
+                blocks.append(
+                    {
+                        "msg": msg,
+                        "lines": msg.get("_lines") or [""],
+                        "role": "output",
+                        "pad_y": max(2, int(3 * self.scale)),
+                        "bg": SHELL_OUT_BG,
+                    }
+                )
+            elif role == "error":
+                blocks.append(
+                    {
+                        "msg": msg,
+                        "lines": msg.get("_lines") or [""],
+                        "role": "error",
+                        "pad_y": pad_panel,
+                        "bg": ERROR_BG,
+                        "border": ERROR_BORDER,
                     }
                 )
             else:
@@ -1821,6 +2060,33 @@ class DeepSeekWorkspace:
                         "role": role,
                     }
                 )
+        working = self._working_indicator()
+        if working is not None:
+            status_text, status_color = working
+            spinner_frames = "|/-\\"
+            spinner = spinner_frames[int(self.time * 8) % len(spinner_frames)]
+            blocks.append(
+                {
+                    "msg": {"role": "working"},
+                    "lines": [status_text],
+                    "role": "working",
+                    "gutter": spinner,
+                    "gutter_color": status_color,
+                    "text_color": DIM,
+                    "italic": True,
+                }
+            )
+        elif self._agent_done and not self._shell_running:
+            blocks.append(
+                {
+                    "msg": {"role": "done"},
+                    "lines": [self._agent_done_text],
+                    "role": "done",
+                    "gutter": "✓",
+                    "gutter_color": (126, 220, 160),
+                    "text_color": (150, 196, 166),
+                }
+            )
         return blocks
 
     def _draw_empty_state(self, surface) -> None:
@@ -1872,14 +2138,66 @@ class DeepSeekWorkspace:
         surface.set_clip(clip_rect)
         selection = self._selection_bounds()
         if self.mono is not None:
+            panel_inset = max(2, int(4 * self.scale))
+            panel_left = self.margin_x - panel_inset
+            panel_width = self.width - 2 * self.margin_x + panel_inset * 2
+            panel_radius = max(4, int(7 * self.scale))
             for block in blocks:
                 lines = block["lines"]
                 role = block["role"]
                 block_h = self._block_height(block)
                 if y + block_h >= self.transcript_top and y <= self.transcript_bottom:
                     gutter, gutter_color, text_color = self._block_style(role)
-                    text_y = y
+                    gutter = block.get("gutter", gutter)
+                    gutter_color = block.get("gutter_color", gutter_color)
+                    if block.get("text_color") is not None:
+                        text_color = block["text_color"]
+                    pad_y = int(block.get("pad_y", 0) or 0)
+                    bg = block.get("bg")
+                    border = block.get("border")
+                    if bg is not None:
+                        panel_rect = pygame.Rect(
+                            panel_left, y, panel_width, block_h
+                        )
+                        pygame.draw.rect(
+                            surface, bg, panel_rect, border_radius=panel_radius
+                        )
+                    if border is not None:
+                        panel_rect = pygame.Rect(
+                            panel_left, y, panel_width, block_h
+                        )
+                        pygame.draw.rect(
+                            surface,
+                            border,
+                            panel_rect,
+                            max(1, int(1 * self.scale)),
+                            border_radius=panel_radius,
+                        )
+                    italic = bool(block.get("italic")) or role == "narration"
+                    font = (
+                        self.mono_italic
+                        if italic and self.mono_italic is not None
+                        else self.mono
+                    )
+                    line_styles = block.get("line_styles")
+                    text_y = y + pad_y
                     for i, line in enumerate(lines):
+                        style = {}
+                        if isinstance(line_styles, list) and i < len(line_styles):
+                            style = line_styles[i] or {}
+                        line_bg = style.get("bg")
+                        if line_bg is not None:
+                            pygame.draw.rect(
+                                surface,
+                                line_bg,
+                                pygame.Rect(
+                                    panel_left,
+                                    text_y,
+                                    panel_width,
+                                    self.line_h,
+                                ),
+                            )
+                        line_fg = style.get("fg", text_color)
                         line_no = len(self._transcript_lines)
                         self._transcript_lines.append({"y": text_y, "text": line})
                         if selection is not None:
@@ -1896,12 +2214,16 @@ class DeepSeekWorkspace:
                                         (col_end - col_start) * self.char_w,
                                         self.line_h,
                                     )
-                                    pygame.draw.rect(surface, (28, 70, 120), highlight)
+                                    pygame.draw.rect(
+                                        surface,
+                                        (40, 86, 140) if line_bg is not None else (28, 70, 120),
+                                        highlight,
+                                    )
                         if i == 0 and gutter != " ":
                             rendered = self.mono.render(gutter, True, gutter_color)
                             surface.blit(rendered, (self.margin_x, text_y))
                         if line:
-                            rendered = self.mono.render(line, True, text_color)
+                            rendered = font.render(line, True, line_fg)
                             surface.blit(rendered, (self.text_x, text_y))
                         text_y += self.line_h
                     if (
@@ -1911,7 +2233,7 @@ class DeepSeekWorkspace:
                     ):
                         last_line = lines[-1]
                         cursor_x = self.text_x + self.mono.size(last_line)[0] + 2
-                        cursor_y = y + (len(lines) - 1) * self.line_h
+                        cursor_y = y + pad_y + (len(lines) - 1) * self.line_h
                         pygame.draw.rect(
                             surface,
                             ACCENT,

@@ -13,6 +13,22 @@ import config as appconfig
 MAX_SESSIONS = 25
 
 
+def _empty_usage() -> dict:
+    return {"input": 0, "output": 0, "cache_read": 0, "total": 0}
+
+
+def _sanitize_usage(raw) -> dict:
+    usage = _empty_usage()
+    if not isinstance(raw, dict):
+        return usage
+    for key in ("input", "output", "cache_read", "total"):
+        try:
+            usage[key] = max(0, int(raw.get(key, 0) or 0))
+        except (TypeError, ValueError):
+            usage[key] = 0
+    return usage
+
+
 def load_store() -> dict:
     """Load saved chat sessions, returning an empty store on any problem."""
     store = {"active_id": None, "sessions": []}
@@ -54,6 +70,15 @@ def load_store() -> dict:
                         messages.append(
                             {"role": msg["role"], "content": msg["content"]}
                         )
+            usage = _sanitize_usage(item.get("usage"))
+            try:
+                cost = max(0.0, float(item.get("cost", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                cost = 0.0
+            try:
+                context_tokens = max(0, int(item.get("context_tokens", 0) or 0))
+            except (TypeError, ValueError):
+                context_tokens = 0
             sessions.append(
                 {
                     "id": session_id,
@@ -61,6 +86,9 @@ def load_store() -> dict:
                     "updated": float(updated),
                     "persona": persona,
                     "messages": messages,
+                    "usage": usage,
+                    "cost": cost,
+                    "context_tokens": context_tokens,
                 }
             )
 
@@ -114,6 +142,9 @@ def create_session(store: dict, persona_id: str = "") -> dict:
         "updated": now,
         "persona": persona_id,
         "messages": [],
+        "usage": _empty_usage(),
+        "cost": 0.0,
+        "context_tokens": 0,
     }
     sessions = store.setdefault("sessions", [])
     sessions.insert(0, session)

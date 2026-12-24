@@ -166,6 +166,12 @@ records are tracked separately from the Typing Speed Test in
 `~/.local/state/system-screensaver/deepseek_chat_stats.json`; the daily best
 resets automatically on a new calendar day while the all-time best is kept.
 
+The header also shows a Pi-style usage/cost line for the current chat session:
+`IN`, `OUT`, `CACHE`, `TOTAL`, estimated `COST`, and `CTX` context usage out of
+1M. Token counts come from DeepSeek API usage; pricing matches the workspace
+(Flash rates) and applies the automatic 50% off-peak discount. Usage/cost/context
+are saved per chat session and restored when resuming or switching sessions.
+
 Chat sessions are saved automatically to
 `~/.local/state/system-screensaver/deepseek_chat_sessions.json` (up to 25 recent
 sessions). When DeepSeek Chat opens again it resumes the active session with its
@@ -229,6 +235,17 @@ Features:
     the selection to the clipboard automatically.
 - `/help`, `/clear` (fresh session in current workspace), `/mode`, `/model`,
   `/workspace` slash commands.
+- **Transcript styling**: user prompts appear in a subtle blue panel, assistant
+  narration before tool calls is shown in dim italic lettering, tool calls and
+  results appear in shaded panels, file edits show red/green diff lines, and
+  the final assistant answer is shown in normal bright text.
+- **Auto-follow & status**: the workspace transcript follows output to the
+  bottom while DeepSeek works (with an animated working indicator and status
+  such as thinking / receiving response / running a tool / running a command).
+  When a long final answer completes, the viewport stops at the beginning of
+  that final readout instead of scrolling past it; short answers stay at the
+  bottom. A green `✓ Done` marker and footer notice confirm completion. Manual
+  scrolling pauses auto-follow; **End** or sending a new message resumes it.
 - **Agent tools** (DeepSeek function calling):
   - Read-only tools run immediately: `list_files`, `read_file` (line-numbered,
     range-limited), and `search_files` (regex search across workspace text files).
