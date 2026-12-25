@@ -82,7 +82,7 @@ class DeepSeekAdventure(DeepSeekChat):
             60,
             (self.button_font.size(label)[0] if self.button_font else 54) + pad * 2,
         )
-        anchor_rect = getattr(self, "theme_rect", self.sessions_rect)
+        anchor_rect = getattr(self, "idle_rect", getattr(self, "theme_rect", self.sessions_rect))
         self.preset_rect = pygame.Rect(
             anchor_rect.x - gap - width,
             anchor_rect.y,
@@ -95,8 +95,8 @@ class DeepSeekAdventure(DeepSeekChat):
 
     def _leftmost_header_button_x(self) -> int:
         if hasattr(self, "preset_rect"):
-            return min(self.preset_rect.x, self.theme_rect.x)
-        return self.theme_rect.x
+            return min(self.preset_rect.x, self.idle_rect.x, self.theme_rect.x)
+        return self.idle_rect.x
 
     def _draw_header(self, surface) -> None:
         super()._draw_header(surface)
@@ -191,6 +191,7 @@ class DeepSeekAdventure(DeepSeekChat):
             return self._handle_preset_overlay_event(event)
         if (
             not self.overlay_open
+            and not self._idle_settings.open
             and event.type == pygame.MOUSEBUTTONDOWN
             and event.button == 1
             and self.preset_rect.collidepoint(event.pos)

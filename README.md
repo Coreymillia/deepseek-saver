@@ -345,3 +345,25 @@ Choose the theme from `system-screensaver settings` → **DeepSeek** → **Theme
 or click the **THEME** button in the header of DeepSeek Chat, DeepSeek Adventure,
 or DeepSeek Workspace to cycle themes immediately. The workspace also supports
 `/theme [default|black|light|comfort]`.
+
+
+## Chatbot Screensaver
+
+DeepSeek Chat, DeepSeek Adventure, and DeepSeek Workspace can play any of the
+existing passive screensavers as an idle effect when you leave them untouched.
+The greeting screensaver is excluded.
+
+- **Universal setting** — one shared selection and timeout across all three
+  chatbot modes (`deepseek_chatbot_saver` and `deepseek_chatbot_timeout` in
+  `config.json`).
+- **On-screen control** — click **IDLE** in the header of Chat, Adventure, or
+  Workspace (or press `Ctrl+I`) to open the Chatbot Screensaver overlay. Pick
+  **Off** or any passive screensaver, and adjust the timeout with `-`/`+`,
+  `←`/`→`, or the mouse buttons.
+- **Device settings** — `system-screensaver settings` → **Screensaver** →
+  **Chatbot screensaver** / **Chatbot idle timeout**.
+- **Waking** — any key, click, scroll, or mouse movement dismisses the idle
+  effect and returns to the chatbot without passing that input to it.
+- Default is **Off** with a 2-minute timeout. Timeout values are clamped to
+  5 seconds–2 hours. The idle countdown pauses while a reply, agent turn, or
+  shell command is actively running.

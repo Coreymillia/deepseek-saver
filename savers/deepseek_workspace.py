@@ -32,6 +32,7 @@ import config as appconfig
 import workspace_store
 import workspace_tools
 import ui_theme
+from idle_settings import ChatbotIdleSettings
 from deepseek_chat import (
     DEEPSEEK_THINKING_LABELS,
     DEEPSEEK_THINKING_MODES,
@@ -169,6 +170,7 @@ class DeepSeekWorkspace:
     # The workspace draws the DeepSeek dot/UTC clock in its own footer
     # instead of letting the global top-right overlay cover header buttons.
     handles_own_overlay = True
+    supports_idle_effect = True
     MAX_INPUT_LEN = 1200
 
     def __init__(self, width: int, height: int, workspace: str | None = None) -> None:
@@ -190,6 +192,7 @@ class DeepSeekWorkspace:
         self.model_id = normalize_model_id(cfg.get("deepseek_workspace_model"))
         self.theme_id = ui_theme.normalize_theme(cfg.get("deepseek_theme"))
         apply_theme(self.theme_id)
+        self._idle_settings = ChatbotIdleSettings(self)
         self.confirm_mode = cfg.get("deepseek_workspace_confirm", "once")
         if self.confirm_mode not in appconfig.WORKSPACE_CONFIRM_MODES:
             self.confirm_mode = "once"
@@ -306,6 +309,7 @@ class DeepSeekWorkspace:
         self.theme_rect = pygame.Rect(0, 0, 0, 0)
         self.sessions_rect = pygame.Rect(0, 0, 0, 0)
         self.new_session_rect = pygame.Rect(0, 0, 0, 0)
+        self.idle_rect = pygame.Rect(0, 0, 0, 0)
         self.reasoning_rect = pygame.Rect(0, 0, 0, 0)
         self.model_rect = pygame.Rect(0, 0, 0, 0)
         self.mode_rect = pygame.Rect(0, 0, 0, 0)
@@ -461,6 +465,16 @@ class DeepSeekWorkspace:
         new_right = self.sessions_rect.x - gap
         self.new_session_rect = pygame.Rect(
             new_right - new_w, theme_y, new_w, self.row2_button_h
+        )
+        idle_label = "IDLE"
+        idle_w = max(
+            42,
+            (self.button_font.size(idle_label)[0] if self.button_font else 32)
+            + pad * 2,
+        )
+        idle_right = self.new_session_rect.x - gap
+        self.idle_rect = pygame.Rect(
+            idle_right - idle_w, theme_y, idle_w, self.row2_button_h
         )
 
     def _load_workspace_entry(self) -> None:
@@ -2006,6 +2020,7 @@ class DeepSeekWorkspace:
                 "  Ctrl+C      cancel a running agent request or shell command\n"
                 "              (copies prompt/last reply when idle)\n"
                 "  Ctrl+O      expand/collapse tool output (or click a tool result)\n"
+                "  Ctrl+I      chatbot screensaver settings (or click IDLE)\n"
                 "  Esc         exit workspace\n"
                 "AGENT mode can use read-only tools directly; file edits and shell commands "
                 "require confirmation. Tip: prefix a prompt with ! to run a shell command."
@@ -2174,6 +2189,8 @@ class DeepSeekWorkspace:
 
     # --- saver loop interface ---
     def handle_event(self, event) -> bool:
+        if self._idle_settings.open:
+            return self._idle_settings.handle_event(event)
         if self._confirm is not None:
             return self._handle_confirm_event(event)
         if self.picker_open:
@@ -2185,6 +2202,9 @@ class DeepSeekWorkspace:
             if event.key == pygame.K_ESCAPE:
                 return True
             mod = getattr(event, "mod", 0)
+            if event.key == pygame.K_i and (mod & pygame.KMOD_CTRL):
+                self._idle_settings.open_overlay()
+                return False
             if event.key == pygame.K_c and (mod & pygame.KMOD_CTRL):
                 if self._shell_running:
                     self._cancel_shell(wait=False)
@@ -2292,6 +2312,9 @@ class DeepSeekWorkspace:
                     return False
                 if self.sessions_rect.collidepoint(event.pos):
                     self._open_sessions_overlay()
+                    return False
+                if self.idle_rect.collidepoint(event.pos):
+                    self._idle_settings.open_overlay()
                     return False
                 if (
                     self.transcript_top <= event.pos[1] <= self.transcript_bottom
@@ -2401,7 +2424,7 @@ class DeepSeekWorkspace:
         if self.path_font is not None:
             max_w = max(
                 40,
-                self.new_session_rect.x
+                self.idle_rect.x
                 - max(8, int(12 * self.scale))
                 - self.margin_x,
             )
@@ -2411,6 +2434,7 @@ class DeepSeekWorkspace:
             rendered = self.path_font.render(path_text, True, TEXT)
             path_y = self.row2_y + (self.row2_h - rendered.get_height()) // 2
             surface.blit(rendered, (self.margin_x, path_y))
+        self._draw_button(surface, self.idle_rect, "IDLE")
         self._draw_button(surface, self.new_session_rect, "NEW")
         self._draw_button(surface, self.sessions_rect, "SESSIONS")
         self._draw_button(
@@ -3481,3 +3505,5 @@ class DeepSeekWorkspace:
             self._draw_confirm(surface)
         if self.session_overlay_open:
             self._draw_sessions_overlay(surface)
+        if self._idle_settings.open:
+            self._idle_settings.draw(surface)

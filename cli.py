@@ -226,6 +226,8 @@ def print_status() -> None:
     print(f"  Workspace reason: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}")
     print(f"  Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}")
     print(f"  UI theme:       {theme_label(cfg.get('deepseek_theme'))}")
+    print(f"  Chatbot saver:  {appconfig.chatbot_saver_label(cfg.get('deepseek_chatbot_saver'))}")
+    print(f"  Chatbot idle:   {appconfig.format_timeout(cfg.get('deepseek_chatbot_timeout', 120))}")
     print(f"  Daemon:         running (PID {pid})" if pid else "  Daemon:         stopped")
     if pid and state.get("screensaver_active"):
         print("  Currently:      screensaver active")
@@ -658,6 +660,72 @@ def interactive_settings() -> int:
             elif ch in ("\x1b", "q"):
                 return None
 
+    def choose_chatbot_saver(stdscr, current: str) -> str | None:
+        names = [""] + appconfig.chatbot_saver_options()
+        selected = names.index(current) if current in names else 0
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            title = " Choose Chatbot Screensaver "
+            try:
+                stdscr.addnstr(0, max(0, (w - len(title)) // 2), title, w - 1, curses.A_BOLD)
+                stdscr.addnstr(
+                    2,
+                    2,
+                    f"↑/↓ select   Enter choose   Esc cancel   [{selected + 1}/{len(names)}]   ", 
+                    w - 3,
+                    curses.A_DIM,
+                )
+            except curses.error:
+                pass
+            list_top = 4
+            visible = max(1, h - 1 - list_top)
+            offset = 0
+            if len(names) > visible:
+                offset = max(0, min(selected - visible // 2, len(names) - visible))
+            for row, index in enumerate(range(offset, min(len(names), offset + visible))):
+                name = names[index]
+                if not name:
+                    line = " Off — no idle effect"
+                else:
+                    info = SAVERS[name]
+                    line = f" {info['name']} — {info['description']}"
+                attr = curses.A_REVERSE if index == selected else curses.A_NORMAL
+                try:
+                    stdscr.addnstr(list_top + row, 2, line.ljust(max(4, w - 5)), w - 4, attr)
+                except curses.error:
+                    pass
+            if len(names) > visible:
+                up = "▲" if offset > 0 else " "
+                down = "▼" if offset + visible < len(names) else " "
+                try:
+                    stdscr.addnstr(h - 1, 2, f"{up} more above   {down} more below", w - 3, curses.A_DIM)
+                except curses.error:
+                    pass
+            stdscr.refresh()
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                return None
+            if ch == curses.KEY_UP or ch == "k":
+                selected = (selected - 1) % len(names)
+            elif ch == curses.KEY_DOWN or ch == "j":
+                selected = (selected + 1) % len(names)
+            elif ch == curses.KEY_HOME:
+                selected = 0
+            elif ch == curses.KEY_END:
+                selected = len(names) - 1
+            elif ch == curses.KEY_PPAGE:
+                selected = max(0, selected - visible)
+            elif ch == curses.KEY_NPAGE:
+                selected = min(len(names) - 1, selected + visible)
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                return names[selected]
+            elif ch in ("\x1b", "q"):
+                return None
+
     def remap_tetris_keys(stdscr, cfg) -> str:
         actions = [
             ("Move left", "tetris_key_left"),
@@ -802,6 +870,8 @@ def interactive_settings() -> int:
                 f" Workspace reason: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}",
                 f" Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}",
                 f" UI theme:       {theme_label(cfg.get('deepseek_theme'))}",
+                f" Chatbot saver:  {appconfig.chatbot_saver_label(cfg.get('deepseek_chatbot_saver'))}",
+                f" Chatbot idle:   {appconfig.format_timeout(cfg.get('deepseek_chatbot_timeout', 120))}",
             ]
             pid = daemon_running()
             lines.append(f" Daemon:         running (PID {pid})" if pid else " Daemon:         stopped")
@@ -868,6 +938,8 @@ def interactive_settings() -> int:
             return [
                 (f"Timeout: {appconfig.format_timeout(cfg['timeout_seconds'])}", "timeout"),
                 (f"Screensaver: {SAVERS[cfg['screensaver']]['name']}", "saver"),
+                (f"Chatbot screensaver: {appconfig.chatbot_saver_label(cfg.get('deepseek_chatbot_saver'))}", "chatbot_saver"),
+                (f"Chatbot idle timeout: {appconfig.format_timeout(cfg.get('deepseek_chatbot_timeout', 120))}", "chatbot_timeout"),
                 (f"Run on boot: {'On' if appconfig.autostart_enabled() else 'Off'}", "boot"),
                 ("Preview now", "preview"),
                 ("Back", "__back__"),
@@ -890,6 +962,22 @@ def interactive_settings() -> int:
                 cfg["screensaver"] = name
                 appconfig.save_config(cfg)
                 return f"Screensaver set to {SAVERS[name]['name']}"
+            if action == "chatbot_saver":
+                names = [""] + appconfig.chatbot_saver_options()
+                current = cfg.get("deepseek_chatbot_saver", "")
+                index = names.index(current) if current in names else 0
+                index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(names)
+                name = names[index]
+                cfg["deepseek_chatbot_saver"] = name
+                appconfig.save_config(cfg)
+                return f"Chatbot screensaver set to {appconfig.chatbot_saver_label(name)}"
+            if action == "chatbot_timeout":
+                minutes = max(1, round(int(cfg.get("deepseek_chatbot_timeout", 120)) / 60))
+                minutes += 1 if ch == curses.KEY_RIGHT else -1
+                minutes = max(1, min(120, minutes))
+                cfg["deepseek_chatbot_timeout"] = minutes * 60
+                appconfig.save_config(cfg)
+                return f"Chatbot idle timeout set to {appconfig.format_timeout(cfg['deepseek_chatbot_timeout'])}"
             return None
 
         def screensaver_enter(action, cfg):
@@ -910,6 +998,26 @@ def interactive_settings() -> int:
                     cfg["screensaver"] = name
                     appconfig.save_config(cfg)
                     return f"Screensaver set to {SAVERS[name]['name']}"
+            elif action == "chatbot_saver":
+                name = choose_chatbot_saver(stdscr, cfg.get("deepseek_chatbot_saver", ""))
+                if name is not None:
+                    cfg["deepseek_chatbot_saver"] = name
+                    appconfig.save_config(cfg)
+                    return f"Chatbot screensaver set to {appconfig.chatbot_saver_label(name)}"
+            elif action == "chatbot_timeout":
+                current_minutes = max(
+                    1, round(int(cfg.get("deepseek_chatbot_timeout", 120)) / 60)
+                )
+                value = prompt_number(
+                    stdscr,
+                    f"Chatbot idle timeout in minutes [{current_minutes}]:",
+                    current_minutes,
+                )
+                if value is not None:
+                    value = max(1, min(120, value))
+                    cfg["deepseek_chatbot_timeout"] = value * 60
+                    appconfig.save_config(cfg)
+                    return f"Chatbot idle timeout set to {appconfig.format_timeout(cfg['deepseek_chatbot_timeout'])}"
             elif action == "boot":
                 enabled = not appconfig.autostart_enabled()
                 appconfig.set_autostart(enabled)

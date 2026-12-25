@@ -100,6 +100,8 @@ DEFAULT_CONFIG = {
     "deepseek_workspace_confirm": "once",
     "deepseek_adventure_preset": DEFAULT_ADVENTURE_PRESET,
     "deepseek_theme": "default",
+    "deepseek_chatbot_saver": "",
+    "deepseek_chatbot_timeout": 120,
     **TETRIS_KEY_DEFAULTS,
 }
 
@@ -177,6 +179,17 @@ def load_config() -> dict:
         adventure_preset = normalize_adventure_preset(adventure_preset)
     cfg["deepseek_adventure_preset"] = adventure_preset
     cfg["deepseek_theme"] = normalize_theme(cfg.get("deepseek_theme", "default"))
+    chatbot_saver = cfg.get("deepseek_chatbot_saver", "")
+    if not isinstance(chatbot_saver, str) or chatbot_saver not in chatbot_saver_options():
+        chatbot_saver = ""
+    cfg["deepseek_chatbot_saver"] = chatbot_saver
+    try:
+        chatbot_timeout = int(
+            cfg.get("deepseek_chatbot_timeout", DEFAULT_CONFIG["deepseek_chatbot_timeout"])
+        )
+    except (TypeError, ValueError):
+        chatbot_timeout = DEFAULT_CONFIG["deepseek_chatbot_timeout"]
+    cfg["deepseek_chatbot_timeout"] = max(5, min(7200, chatbot_timeout))
     for key, default in TETRIS_KEY_DEFAULTS.items():
         cfg[key] = normalize_key_token(cfg.get(key, default), default)
     return cfg
@@ -207,6 +220,22 @@ def format_key_token(token: str) -> str:
 
 def is_interactive_saver(name: str) -> bool:
     return bool(SAVERS.get(name, {}).get("interactive", False))
+
+
+def chatbot_saver_options() -> list[str]:
+    """Passive non-DeepSeek savers selectable as the chatbot idle effect."""
+    return [
+        name
+        for name, info in SAVERS.items()
+        if not info.get("interactive", False) and not name.startswith("deepseek_")
+    ]
+
+
+def chatbot_saver_label(name: str) -> str:
+    if not name:
+        return "Off"
+    info = SAVERS.get(name)
+    return info["name"] if info else "Off"
 
 
 def normalize_holidays(value) -> list[str]:

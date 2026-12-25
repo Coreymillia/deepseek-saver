@@ -20,6 +20,7 @@ import pygame
 import chat_sessions
 import config as appconfig
 import ui_theme
+from idle_settings import ChatbotIdleSettings
 from deepseek_chat import (
     GREETING_PROMPT,
     GreetingResult,
@@ -111,6 +112,7 @@ class DeepSeekChat:
     PAUSE_SECONDS = 2.0
     SESSIONS_PATH = appconfig.DEEPSEEK_CHAT_SESSIONS_PATH
     handles_own_overlay = True
+    supports_idle_effect = True
 
     def __init__(self, width: int, height: int) -> None:
         self.width = width
@@ -127,6 +129,7 @@ class DeepSeekChat:
         self.holidays = set(cfg.get("deepseek_holidays", []))
         self.theme_id = ui_theme.normalize_theme(cfg.get("deepseek_theme"))
         apply_theme(self.theme_id)
+        self._idle_settings = ChatbotIdleSettings(self)
         self.show_dot = bool(cfg.get("deepseek_dot", False))
         clock_mode = cfg.get("deepseek_clock", "off")
         self.clock_mode = clock_mode if clock_mode in ("off", "24h", "12h") else "off"
@@ -314,12 +317,24 @@ class DeepSeekChat:
             width,
             self.button_h,
         )
+        idle_label = "IDLE"
+        idle_w = max(
+            44,
+            (self.button_font.size(idle_label)[0] if self.button_font else 34)
+            + pad * 2,
+        )
+        self.idle_rect = pygame.Rect(
+            self.theme_rect.x - gap - idle_w,
+            self.button_y,
+            idle_w,
+            self.button_h,
+        )
 
     def _relayout_extra_buttons(self) -> None:
         pass
 
     def _leftmost_header_button_x(self) -> int:
-        return self.theme_rect.x
+        return self.idle_rect.x
 
     def _cycle_theme(self) -> None:
         ids = list(ui_theme.THEME_IDS)
@@ -932,6 +947,8 @@ class DeepSeekChat:
     # --- saver loop interface ---
     def handle_event(self, event) -> bool:
         """Return True to exit the screensaver (Esc only)."""
+        if self._idle_settings.open:
+            return self._idle_settings.handle_event(event)
         if self.overlay_open:
             return self._handle_overlay_event(event)
 
@@ -939,6 +956,11 @@ class DeepSeekChat:
             if event.key == pygame.K_ESCAPE:
                 return True
             if self.state == "unconfigured":
+                return False
+            if event.key == pygame.K_i and (
+                getattr(event, "mod", 0) & pygame.KMOD_CTRL
+            ):
+                self._idle_settings.open_overlay()
                 return False
             if event.key == pygame.K_UP:
                 self._scroll_by(self._arrow_step())
@@ -993,6 +1015,9 @@ class DeepSeekChat:
                     return False
                 if self.theme_rect.collidepoint(event.pos):
                     self._cycle_theme()
+                    return False
+                if self.idle_rect.collidepoint(event.pos):
+                    self._idle_settings.open_overlay()
                     return False
                 if self.send_rect.collidepoint(event.pos):
                     self._submit()
@@ -1143,6 +1168,7 @@ class DeepSeekChat:
             self.theme_rect,
             f"THEME: {ui_theme.theme_label(self.theme_id).upper()}",
         )
+        self._draw_header_button(surface, self.idle_rect, "IDLE")
         if (self.show_dot or self.clock_mode != "off") and (
             self.token_font is not None or self.hint_font is not None
         ):
@@ -1602,3 +1628,5 @@ class DeepSeekChat:
         self._draw_input(surface)
         if self.overlay_open:
             self._draw_sessions_overlay(surface)
+        if self._idle_settings.open:
+            self._idle_settings.draw(surface)
