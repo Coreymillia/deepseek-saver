@@ -17,6 +17,10 @@ import pygame
 import config as appconfig
 import ui_theme
 from deepseek_chat import get_persona, request_greeting
+from groq_chat import (
+    DEFAULT_GROQ_MODEL,
+    request_greeting as request_groq_greeting,
+)
 
 ACCENT = (0, 191, 255)
 TEXT = (236, 242, 255)
@@ -50,8 +54,17 @@ class DeepSeekGreeter:
         self.scale = max(0.5, self.unit / 480.0)
 
         cfg = appconfig.load_config()
+        self.provider = cfg.get("chat_provider", "deepseek")
+        if self.provider not in ("deepseek", "groq"):
+            self.provider = "deepseek"
+        self.provider_name = "Groq" if self.provider == "groq" else "DeepSeek"
         self.persona = get_persona(cfg.get("deepseek_persona", "neutral"))
-        self.api_key = cfg.get("deepseek_api_key", "")
+        if self.provider == "groq":
+            self.api_key = cfg.get("groq_api_key", "")
+            self.model = cfg.get("groq_model", DEFAULT_GROQ_MODEL)
+        else:
+            self.api_key = cfg.get("deepseek_api_key", "")
+            self.model = "deepseek-flash"
         self.thinking = cfg.get("deepseek_thinking", "off")
         self.theme_id = ui_theme.normalize_theme(cfg.get("deepseek_theme"))
         apply_theme(self.theme_id)
@@ -79,11 +92,19 @@ class DeepSeekGreeter:
 
     # --- setup / request ---
     def _fetch(self) -> None:
-        result = request_greeting(
-            self.api_key,
-            self.persona,
-            thinking=self.thinking,
-        )
+        if self.provider == "groq":
+            result = request_groq_greeting(
+                self.api_key,
+                self.persona,
+                thinking=self.thinking,
+                model=self.model,
+            )
+        else:
+            result = request_greeting(
+                self.api_key,
+                self.persona,
+                thinking=self.thinking,
+            )
         with self._lock:
             self._result = result
 
@@ -186,9 +207,9 @@ class DeepSeekGreeter:
             self._reply_shown_at = now
             self.state = "greeting"
         else:
-            self.error = result.message or "DeepSeek request failed."
+            self.error = result.message or f"{self.provider_name} request failed."
             self.state = "error"
-            print(f"DeepSeek Greeter: {self.error}", file=sys.stderr)
+            print(f"{self.provider_name} Greeter: {self.error}", file=sys.stderr)
 
     def draw(self, surface: pygame.Surface) -> None:
         surface.blit(self.bg, (0, 0))
@@ -310,13 +331,14 @@ class DeepSeekGreeter:
     def _draw_unconfigured(self, surface) -> None:
         self._draw_sad_screen(
             surface,
-            "DeepSeek is not configured.",
-            "Run 'system-screensaver settings' to add your DeepSeek API key.",
+            f"{self.provider_name} is not configured.",
+            "Run 'system-screensaver settings' to add your "
+            f"{self.provider_name} API key.",
         )
 
     def _draw_error(self, surface) -> None:
         self._draw_sad_screen(
             surface,
-            "DeepSeek could not be reached.",
+            f"{self.provider_name} could not be reached.",
             self.error or "Check your API key and network connection.",
         )

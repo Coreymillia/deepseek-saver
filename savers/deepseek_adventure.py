@@ -24,6 +24,7 @@ class DeepSeekAdventure(DeepSeekChat):
     interactive = True
     show_cursor = True
     SESSIONS_PATH = appconfig.DEEPSEEK_ADVENTURE_SESSIONS_PATH
+    GROQ_SESSIONS_PATH = appconfig.GROQ_ADVENTURE_SESSIONS_PATH
 
     def __init__(self, width: int, height: int, preset: str | None = None) -> None:
         cfg = appconfig.load_config()

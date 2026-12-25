@@ -30,6 +30,15 @@ from adventure_presets import (  # noqa: E402
     adventure_preset_name,
 )
 from ui_theme import THEME_IDS, theme_label  # noqa: E402
+from groq_chat import (  # noqa: E402
+    DEFAULT_GROQ_MODEL,
+    GROQ_FREE_RPD,
+    GROQ_FREE_RPM,
+    GROQ_FREE_TPD,
+    GROQ_FREE_TPM,
+    GROQ_MODEL_IDS,
+    groq_model_name,
+)
 from deepseek_chat import (  # noqa: E402
     DEEPSEEK_THINKING_LABELS,
     DEEPSEEK_THINKING_MODES,
@@ -219,9 +228,12 @@ def print_status() -> None:
     print(f"  DeepSeek hols:  {len(holidays)} dates (editable in config)")
     phase, _color = deepseek_state(holidays=holidays)
     print(f"  DeepSeek now:   {phase} (UTC)")
+    print(f"  Chat provider:  {appconfig.chat_provider_label(cfg.get('chat_provider'))}")
     print(f"  DeepSeek key:   {'Set' if cfg.get('deepseek_api_key') else 'Not set'}")
-    print(f"  DeepSeek who:   {persona_name(cfg.get('deepseek_persona', 'neutral'))}")
-    print(f"  DeepSeek think: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}")
+    print(f"  Groq key:       {'Set' if cfg.get('groq_api_key') else 'Not set'}")
+    print(f"  Groq model:     {groq_model_name(cfg.get('groq_model', DEFAULT_GROQ_MODEL))}")
+    print(f"  Chat persona:   {persona_name(cfg.get('deepseek_persona', 'neutral'))}")
+    print(f"  Chat reasoning: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}")
     print(f"  Workspace model: {model_name(cfg.get('deepseek_workspace_model'))}")
     print(f"  Workspace reason: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}")
     print(f"  Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}")
@@ -858,7 +870,10 @@ def interactive_settings() -> int:
                 f" Timeout:        {appconfig.format_timeout(cfg['timeout_seconds'])}",
                 f" Screensaver:    {SAVERS[cfg['screensaver']]['name']} ({cfg['screensaver']})",
                 f" Run on boot:    {'On' if appconfig.autostart_enabled() else 'Off'}",
+                f" Chat provider:  {appconfig.chat_provider_label(cfg.get('chat_provider'))}",
                 f" DeepSeek key:   {'Set' if cfg.get('deepseek_api_key') else 'Not set'}",
+                f" Groq key:       {'Set' if cfg.get('groq_api_key') else 'Not set'}",
+                f" Groq model:     {groq_model_name(cfg.get('groq_model', DEFAULT_GROQ_MODEL))}",
                 f" DeepSeek dot:   {'On' if cfg.get('deepseek_dot') else 'Off'} ({cfg.get('deepseek_dot_size', 4)} px)",
                 f" DeepSeek clock: {CLOCK_LABELS.get(cfg.get('deepseek_clock', 'off'), 'Off')}",
                 f" DeepSeek hols:  {len(cfg.get('deepseek_holidays', []))} dates",
@@ -1243,6 +1258,61 @@ def interactive_settings() -> int:
                 return message
             return None
 
+        # --- Groq category ---
+        def groq_items(cfg):
+            caps = (
+                f"{GROQ_FREE_RPM} RPM · {GROQ_FREE_RPD}/day · "
+                f"{GROQ_FREE_TPM // 1000}K TPM · {GROQ_FREE_TPD // 1000}K/day"
+            )
+            return [
+                (f"Groq API key: {'Set' if cfg.get('groq_api_key') else 'Not set'}", "groq_api_key"),
+                (f"Groq model: {groq_model_name(cfg.get('groq_model', DEFAULT_GROQ_MODEL))}", "groq_model"),
+                (f"Free caps: {caps}", "groq_caps"),
+                ("Back", "__back__"),
+            ]
+
+        def groq_cycle(ch, action, cfg):
+            if action == "groq_model":
+                ids = list(GROQ_MODEL_IDS)
+                current = cfg.get("groq_model", DEFAULT_GROQ_MODEL)
+                index = ids.index(current) if current in ids else 0
+                index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(ids)
+                cfg["groq_model"] = ids[index]
+                appconfig.save_config(cfg)
+                return f"Groq model: {groq_model_name(ids[index])} (free-tier capped)"
+            return None
+
+        def groq_enter(action, cfg):
+            if action == "__back__":
+                return "__back__"
+            if action == "groq_api_key":
+                value = prompt_text(
+                    stdscr,
+                    f"Groq API key ({'currently set' if cfg.get('groq_api_key') else 'not set'}):",
+                    mask=True,
+                )
+                if value is not None and value.strip():
+                    cfg["groq_api_key"] = value.strip()
+                    appconfig.save_config(cfg)
+                    return "Groq API key saved"
+                if value is not None:
+                    return "Groq API key unchanged"
+                return None
+            if action == "groq_model":
+                ids = list(GROQ_MODEL_IDS)
+                current = cfg.get("groq_model", DEFAULT_GROQ_MODEL)
+                index = ids.index(current) if current in ids else 0
+                index = (index + 1) % len(ids)
+                cfg["groq_model"] = ids[index]
+                appconfig.save_config(cfg)
+                return f"Groq model: {groq_model_name(ids[index])} (free-tier capped)"
+            if action == "groq_caps":
+                return (
+                    f"Groq free tier: {GROQ_FREE_RPM} RPM, {GROQ_FREE_RPD} requests/day, "
+                    f"{GROQ_FREE_TPM:,} tokens/min, {GROQ_FREE_TPD:,} tokens/day"
+                )
+            return None
+
         # --- Tetris category ---
         def tetris_items(cfg):
             return [
@@ -1264,13 +1334,35 @@ def interactive_settings() -> int:
         def main_items(cfg):
             return [
                 (f"Screensaver — {SAVERS[cfg['screensaver']]['name']}", "cat_screensaver"),
+                (f"Chat provider: {appconfig.chat_provider_label(cfg.get('chat_provider'))}", "chat_provider"),
                 ("DeepSeek", "cat_deepseek"),
+                ("Groq", "cat_groq"),
                 ("Tetris", "cat_tetris"),
                 ("Status", "status"),
                 ("Quit", "quit"),
             ]
 
+        def main_cycle(ch, action, cfg):
+            if action == "chat_provider":
+                providers = list(appconfig.CHAT_PROVIDERS)
+                current = cfg.get("chat_provider", "deepseek")
+                index = providers.index(current) if current in providers else 0
+                index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(providers)
+                provider = providers[index]
+                cfg["chat_provider"] = provider
+                appconfig.save_config(cfg)
+                return f"Chat provider set to {appconfig.chat_provider_label(provider)}"
+            return None
+
         def main_enter(action, cfg):
+            if action == "chat_provider":
+                providers = list(appconfig.CHAT_PROVIDERS)
+                current = cfg.get("chat_provider", "deepseek")
+                index = providers.index(current) if current in providers else 0
+                provider = providers[(index + 1) % len(providers)]
+                cfg["chat_provider"] = provider
+                appconfig.save_config(cfg)
+                return f"Chat provider set to {appconfig.chat_provider_label(provider)}"
             if action == "cat_screensaver":
                 result = menu_loop(
                     " Screensaver ",
@@ -1285,6 +1377,14 @@ def interactive_settings() -> int:
                     deepseek_items,
                     deepseek_cycle,
                     deepseek_enter,
+                )
+                return "__quit__" if result == "__quit__" else None
+            if action == "cat_groq":
+                result = menu_loop(
+                    " Groq ",
+                    groq_items,
+                    groq_cycle,
+                    groq_enter,
                 )
                 return "__quit__" if result == "__quit__" else None
             if action == "cat_tetris":
@@ -1305,7 +1405,7 @@ def interactive_settings() -> int:
         menu_loop(
             " System Screensaver ",
             main_items,
-            lambda ch, action, cfg: None,
+            main_cycle,
             main_enter,
         )
 

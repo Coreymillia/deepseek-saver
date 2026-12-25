@@ -35,6 +35,12 @@ from deepseek_models import (
     get_model,
     normalize_usage,
 )
+from groq_chat import (
+    DEFAULT_GROQ_MODEL,
+    get_groq_model,
+    request_greeting as request_groq_greeting,
+    stream_chat_request as stream_groq_chat_request,
+)
 from overlay import draw_indicator_line, is_deepseek_peak
 
 ACCENT = (0, 191, 255)
@@ -111,6 +117,7 @@ class DeepSeekChat:
     MIN_WPM_CHARS = 10
     PAUSE_SECONDS = 2.0
     SESSIONS_PATH = appconfig.DEEPSEEK_CHAT_SESSIONS_PATH
+    GROQ_SESSIONS_PATH = appconfig.GROQ_CHAT_SESSIONS_PATH
     handles_own_overlay = True
     supports_idle_effect = True
 
@@ -122,9 +129,22 @@ class DeepSeekChat:
 
         cfg = appconfig.load_config()
         self.cfg = cfg
-        self.sessions_path = self.SESSIONS_PATH
+        self.provider = cfg.get("chat_provider", "deepseek")
+        if self.provider not in ("deepseek", "groq"):
+            self.provider = "deepseek"
+        self.provider_name = "Groq" if self.provider == "groq" else "DeepSeek"
+        self.sessions_path = (
+            self.GROQ_SESSIONS_PATH
+            if self.provider == "groq"
+            else self.SESSIONS_PATH
+        )
         self.persona = self._load_identity(cfg)
-        self.api_key = cfg.get("deepseek_api_key", "")
+        if self.provider == "groq":
+            self.api_key = cfg.get("groq_api_key", "")
+            self.model = cfg.get("groq_model", DEFAULT_GROQ_MODEL)
+        else:
+            self.api_key = cfg.get("deepseek_api_key", "")
+            self.model = "deepseek-flash"
         self.thinking = cfg.get("deepseek_thinking", "off")
         self.holidays = set(cfg.get("deepseek_holidays", []))
         self.theme_id = ui_theme.normalize_theme(cfg.get("deepseek_theme"))
@@ -294,13 +314,20 @@ class DeepSeekChat:
     def _sync_identity_from_session(self, session: dict) -> None:
         pass
 
-    def _start_initial_turn(self) -> None:
-        self._start_request(
-            "greeting",
-            lambda: request_greeting(
-                self.api_key, self.persona, thinking=self.thinking
-            ),
+    def _request_greeting(self) -> GreetingResult:
+        if self.provider == "groq":
+            return request_groq_greeting(
+                self.api_key,
+                self.persona,
+                thinking=self.thinking,
+                model=self.model,
+            )
+        return request_greeting(
+            self.api_key, self.persona, thinking=self.thinking
         )
+
+    def _start_initial_turn(self) -> None:
+        self._start_request("greeting", self._request_greeting)
 
     def _layout_theme_button(self) -> None:
         pad = max(7, int(9 * self.scale))
@@ -599,8 +626,12 @@ class DeepSeekChat:
         self._request_history = [
             {"role": "user", "content": GREETING_PROMPT}
         ] if kind == "greeting" else []
-        self._request_off_peak = not is_deepseek_peak(
-            datetime.now(timezone.utc), self.holidays
+        self._request_off_peak = (
+            False
+            if self.provider == "groq"
+            else not is_deepseek_peak(
+                datetime.now(timezone.utc), self.holidays
+            )
         )
         with self._lock:
             self._request_seq += 1
@@ -617,7 +648,9 @@ class DeepSeekChat:
             try:
                 result = fn()
             except Exception as exc:  # noqa: BLE001 - network errors vary
-                result = GreetingResult(False, f"DeepSeek request failed: {exc}")
+                result = GreetingResult(
+                    False, f"{self.provider_name} request failed: {exc}"
+                )
             with self._lock:
                 if seq == self._request_seq:
                     self._result = (seq, kind, result)
@@ -638,8 +671,12 @@ class DeepSeekChat:
     def _start_stream_request(self, history: list[dict]) -> None:
         self._request_system_prompt = self.persona.get("prompt", "")
         self._request_history = [dict(turn) for turn in history]
-        self._request_off_peak = not is_deepseek_peak(
-            datetime.now(timezone.utc), self.holidays
+        self._request_off_peak = (
+            False
+            if self.provider == "groq"
+            else not is_deepseek_peak(
+                datetime.now(timezone.utc), self.holidays
+            )
         )
         with self._lock:
             self._request_seq += 1
@@ -654,16 +691,29 @@ class DeepSeekChat:
 
         def run() -> None:
             try:
-                result = stream_chat_request(
-                    self.api_key,
-                    self.persona,
-                    history,
-                    on_delta=lambda chunk: self._on_stream_delta(seq, chunk),
-                    thinking=self.thinking,
-                    cancel_check=lambda: self._is_cancelled(seq),
-                )
+                if self.provider == "groq":
+                    result = stream_groq_chat_request(
+                        self.api_key,
+                        self.persona,
+                        history,
+                        on_delta=lambda chunk: self._on_stream_delta(seq, chunk),
+                        thinking=self.thinking,
+                        model=self.model,
+                        cancel_check=lambda: self._is_cancelled(seq),
+                    )
+                else:
+                    result = stream_chat_request(
+                        self.api_key,
+                        self.persona,
+                        history,
+                        on_delta=lambda chunk: self._on_stream_delta(seq, chunk),
+                        thinking=self.thinking,
+                        cancel_check=lambda: self._is_cancelled(seq),
+                    )
             except Exception as exc:  # noqa: BLE001 - network errors vary
-                result = GreetingResult(False, f"DeepSeek request failed: {exc}")
+                result = GreetingResult(
+                    False, f"{self.provider_name} request failed: {exc}"
+                )
             with self._lock:
                 if seq == self._request_seq:
                     self._result = (seq, "chat_stream", result)
@@ -696,7 +746,10 @@ class DeepSeekChat:
                 self._request_system_prompt, self._request_history, reply_text
             )
         tokens = normalize_usage(usage)
-        cost = compute_cost("deepseek-flash", usage, self._request_off_peak)
+        if self.provider == "groq":
+            cost = 0.0
+        else:
+            cost = compute_cost("deepseek-flash", usage, self._request_off_peak)
         if self.session is not None:
             totals = self.session.setdefault(
                 "usage",
@@ -731,7 +784,10 @@ class DeepSeekChat:
                 self._persist_stream_partial(final_text)
             self._record_usage(result, final_text)
         else:
-            message = result.message or "DeepSeek response did not contain reply text"
+            message = (
+                result.message
+                or f"{self.provider_name} response did not contain reply text"
+            )
             if streamed:
                 if self._stream_msg is not None:
                     self._stream_msg["content"] = streamed
@@ -748,7 +804,7 @@ class DeepSeekChat:
             self._add_message("error", message)
             if result.usage is not None:
                 self._record_usage(result, streamed)
-            print(f"DeepSeek Chat: {message}", file=sys.stderr)
+            print(f"{self.provider_name} Chat: {message}", file=sys.stderr)
         self._reset_stream_state()
 
     def _new_session(self) -> None:
@@ -1047,11 +1103,11 @@ class DeepSeekChat:
             self._add_message("assistant", result.reply.strip())
             self._record_usage(result, result.reply.strip())
         else:
-            message = result.message or "DeepSeek request failed."
+            message = result.message or f"{self.provider_name} request failed."
             self._add_message("error", message)
             if result.usage is not None:
                 self._record_usage(result, result.reply or "")
-            print(f"DeepSeek Chat: {message}", file=sys.stderr)
+            print(f"{self.provider_name} Chat: {message}", file=sys.stderr)
 
     # --- drawing ---
     def _draw_sad_face(self, surface, cx: int, cy: int, radius: int) -> None:
@@ -1080,7 +1136,7 @@ class DeepSeekChat:
         radius = max(28, int(self.unit * 0.10))
         self._draw_sad_face(surface, self.width // 2, int(self.height * 0.34), radius)
 
-        title = "DeepSeek is not configured."
+        title = f"{self.provider_name} is not configured."
         if self.title_font is not None:
             rendered = self.title_font.render(title, True, TEXT)
             rect = rendered.get_rect(
@@ -1088,7 +1144,10 @@ class DeepSeekChat:
             )
             surface.blit(rendered, rect)
 
-        hint = "Run 'system-screensaver settings' to add your DeepSeek API key."
+        hint = (
+            "Run 'system-screensaver settings' to add your "
+            f"{self.provider_name} API key."
+        )
         if self.hint_big_font is not None:
             max_w = int(self.width * 0.82)
             lines = self._wrap(hint, self.hint_big_font, max_w)[:3]
@@ -1169,7 +1228,8 @@ class DeepSeekChat:
             f"THEME: {ui_theme.theme_label(self.theme_id).upper()}",
         )
         self._draw_header_button(surface, self.idle_rect, "IDLE")
-        if (self.show_dot or self.clock_mode != "off") and (
+        show_peak_dot = self.show_dot and self.provider != "groq"
+        if (show_peak_dot or self.clock_mode != "off") and (
             self.token_font is not None or self.hint_font is not None
         ):
             gap = max(8, int(10 * self.scale))
@@ -1184,7 +1244,7 @@ class DeepSeekChat:
                     right_x,
                     self.header_top + self.header_h // 2,
                     self.token_font or self.hint_font,
-                    show_dot=self.show_dot,
+                    show_dot=show_peak_dot,
                     clock_mode=self.clock_mode,
                     dot_radius=inline_radius,
                     holidays=self.holidays,
@@ -1262,7 +1322,11 @@ class DeepSeekChat:
             )
             usage_surf = self.token_font.render(usage_text, True, DIM)
             surface.blit(usage_surf, (self.margin_x, self.usage_top))
-            model = get_model("deepseek-flash")
+            model = (
+                get_groq_model(self.model)
+                if self.provider == "groq"
+                else get_model("deepseek-flash")
+            )
             try:
                 context_tokens = int(self.session.get("context_tokens", 0) or 0) if self.session else 0
             except (TypeError, ValueError):

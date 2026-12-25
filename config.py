@@ -19,12 +19,16 @@ from deepseek_models import (
     normalize_model_id,
 )
 from deepseek_chat import DEFAULT_PERSONA, DEEPSEEK_THINKING_MODES, PERSONA_IDS
+from groq_chat import DEFAULT_GROQ_MODEL, normalize_groq_model
 from adventure_presets import (
     ADVENTURE_PRESET_IDS,
     DEFAULT_ADVENTURE_PRESET,
     normalize_adventure_preset,
 )
 from ui_theme import THEME_IDS, normalize_theme
+
+CHAT_PROVIDERS = ("deepseek", "groq")
+CHAT_PROVIDER_LABELS = {"deepseek": "DeepSeek", "groq": "Groq"}
 
 WORKSPACE_CONFIRM_MODES = ("once", "every")
 WORKSPACE_CONFIRM_LABELS = {
@@ -41,6 +45,8 @@ TYPING_STATS_PATH = STATE_DIR / "typing_stats.json"
 DEEPSEEK_CHAT_SESSIONS_PATH = STATE_DIR / "deepseek_chat_sessions.json"
 DEEPSEEK_CHAT_STATS_PATH = STATE_DIR / "deepseek_chat_stats.json"
 DEEPSEEK_ADVENTURE_SESSIONS_PATH = STATE_DIR / "deepseek_adventure_sessions.json"
+GROQ_CHAT_SESSIONS_PATH = STATE_DIR / "groq_chat_sessions.json"
+GROQ_ADVENTURE_SESSIONS_PATH = STATE_DIR / "groq_adventure_sessions.json"
 DEEPSEEK_WORKSPACE_STATE_PATH = STATE_DIR / "deepseek_workspace.json"
 
 AUTOSTART_PATH = (
@@ -93,6 +99,9 @@ DEFAULT_CONFIG = {
     "deepseek_clock": "off",
     "deepseek_holidays": [],
     "deepseek_api_key": "",
+    "chat_provider": "deepseek",
+    "groq_api_key": "",
+    "groq_model": DEFAULT_GROQ_MODEL,
     "deepseek_persona": DEFAULT_PERSONA,
     "deepseek_thinking": "off",
     "deepseek_workspace_model": DEFAULT_WORKSPACE_MODEL,
@@ -141,6 +150,14 @@ def load_config() -> dict:
     cfg["deepseek_holidays"] = normalize_holidays(cfg.get("deepseek_holidays"))
     api_key = cfg.get("deepseek_api_key", "")
     cfg["deepseek_api_key"] = api_key.strip() if isinstance(api_key, str) else ""
+    provider = cfg.get("chat_provider", "deepseek")
+    provider = provider.strip().lower() if isinstance(provider, str) else "deepseek"
+    if provider not in CHAT_PROVIDERS:
+        provider = "deepseek"
+    cfg["chat_provider"] = provider
+    groq_key = cfg.get("groq_api_key", "")
+    cfg["groq_api_key"] = groq_key.strip() if isinstance(groq_key, str) else ""
+    cfg["groq_model"] = normalize_groq_model(cfg.get("groq_model", DEFAULT_GROQ_MODEL))
     persona = cfg.get("deepseek_persona", DEFAULT_PERSONA)
     if persona not in PERSONA_IDS:
         persona = DEFAULT_PERSONA
@@ -236,6 +253,10 @@ def chatbot_saver_label(name: str) -> str:
         return "Off"
     info = SAVERS.get(name)
     return info["name"] if info else "Off"
+
+
+def chat_provider_label(provider: str) -> str:
+    return CHAT_PROVIDER_LABELS.get(provider, CHAT_PROVIDER_LABELS["deepseek"])
 
 
 def normalize_holidays(value) -> list[str]:

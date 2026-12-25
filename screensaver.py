@@ -79,10 +79,16 @@ def run(saver_name: str, workspace: str | None = None) -> int:
         cfg = appconfig.load_config()
         deepseek_overlay = None
         if not getattr(saver, "handles_own_overlay", False):
+            show_peak_dot = bool(cfg.get("deepseek_dot", False))
+            if (
+                saver_name in ("deepseek_greeter", "deepseek_chat", "deepseek_adventure")
+                and cfg.get("chat_provider", "deepseek") == "groq"
+            ):
+                show_peak_dot = False
             deepseek_overlay = DeepSeekOverlay(
                 width,
                 height,
-                show_dot=cfg.get("deepseek_dot", False),
+                show_dot=show_peak_dot,
                 clock_mode=cfg.get("deepseek_clock", "off"),
                 holidays=cfg.get("deepseek_holidays", []),
                 dot_radius=cfg.get("deepseek_dot_size", 4),
