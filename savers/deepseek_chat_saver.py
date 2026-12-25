@@ -270,6 +270,7 @@ class DeepSeekChat:
 
         self.messages: list[dict] = []
         self.input_text = ""
+        self.input_placeholder = "Type a message..."
         self.scroll_offset = 0.0  # viewport top in chat-content pixels
         self._scroll_anchor_msg: dict | None = None
         self._anchor_screen_y = 0.0
@@ -1928,7 +1929,7 @@ class DeepSeekChat:
                     shown = shown[1:]
                 color = TEXT
             else:
-                shown = "Type a message..."
+                shown = self.input_placeholder
                 color = DIM
 
             rendered = font.render(shown, True, color)

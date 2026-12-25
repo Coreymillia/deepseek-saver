@@ -320,6 +320,13 @@ Presets are ported from DaliCam's text-based Game Bot presets (no images yet):
 **Illustrated Adventure** is also available as its own screensaver mode right
 after DeepSeek Adventure in the screensaver picker (`illustrated_adventure`).
 
+Every story reply (Brutal Survival, Relaxing Mystery, Detective Case, Open
+Adventure, and Illustrated Adventure) ends with a numbered **Choices** menu and
+a closing line telling you to type a number or your own action. Reply with the
+option number to follow a listed choice, or type anything else to steer the
+story freely. The setup questionnaire is shown only once and is never repeated
+by the model. (Word Duel remains a word-chain game where you type a word.)
+
 Controls:
 
 - **PRESETS** button opens the preset chooser; selecting a preset starts a fresh

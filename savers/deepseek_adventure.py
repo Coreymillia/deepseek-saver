@@ -46,6 +46,7 @@ class DeepSeekAdventure(DeepSeekChat):
         self._illustrated_confirm_continue = pygame.Rect(0, 0, 0, 0)
         super().__init__(width, height)
         self._layout_preset_button()
+        self._update_input_placeholder()
 
     # --- identity / initial turn overrides ---
     def _preset_identity(self, preset_id: str) -> dict:
@@ -71,6 +72,15 @@ class DeepSeekAdventure(DeepSeekChat):
         )
         self._requested_preset = preset_id
         self.persona = self._preset_identity(preset_id)
+        self._update_input_placeholder()
+
+    def _update_input_placeholder(self) -> None:
+        if self._requested_preset == "word-duel":
+            self.input_placeholder = "Type your word..."
+        elif self._is_illustrated_mode():
+            self.input_placeholder = "Type a number or describe your action..."
+        else:
+            self.input_placeholder = "Type a number or your own action..."
 
     def _start_initial_turn(self) -> None:
         preset = get_adventure_preset(self._requested_preset)
@@ -199,6 +209,7 @@ class DeepSeekAdventure(DeepSeekChat):
         preset_id = normalize_adventure_preset(preset_id)
         self._requested_preset = preset_id
         self.persona = self._preset_identity(preset_id)
+        self._update_input_placeholder()
         cfg = appconfig.load_config()
         cfg["deepseek_adventure_preset"] = preset_id
         appconfig.save_config(cfg)
