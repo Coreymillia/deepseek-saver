@@ -203,8 +203,21 @@ Features:
   `@path` in AGENT mode (or a shell-quoted path in SHELL mode). Use **+ New
   folder in ...** or **Ctrl+N** to create a new folder inside the current
   directory and navigate into it; Enter on **Use this folder** selects the
-  workspace. Each workspace keeps its own transcript, token/cost totals, mode,
-  and input history in `~/.local/state/system-screensaver/deepseek_workspace.json`.
+  workspace. Each workspace keeps multiple saved coding sessions (transcript,
+  tool calls/results, token/cost totals, context size, per-session one-time
+  confirmation state) plus its workspace-level mode and input history in
+  `~/.local/state/system-screensaver/deepseek_workspace.json`. Existing
+  single-transcript workspace files migrate automatically into a saved session.
+- **Workspace sessions**:
+  - **NEW** (or `/new`, `/clear`) starts a fresh session while keeping previous
+    sessions saved.
+  - **SESSIONS** (or `/sessions`) opens a list of saved sessions for this
+    workspace showing title, last-updated time, message count, and active
+    marker. Click a session to resume it. `Esc` closes the overlay; `↑/↓` or the
+    mouse wheel scrolls the list.
+  - The active session is remembered per workspace and restored on relaunch.
+  - A new session resets one-time code-change confirmation; resuming an old
+    session restores its own confirmation state, transcript, and usage/cost.
 - **AGENT / SHELL mode toggle** (`MODE` button or `/mode`):
   - **AGENT** sends prompts to DeepSeek (streamed) with the workspace path and
     top-level folder listing included as context.
@@ -258,6 +271,10 @@ Features:
 - **Agent tools** (DeepSeek function calling):
   - Read-only tools run immediately: `list_files`, `read_file` (line-numbered,
     range-limited), and `search_files` (regex search across workspace text files).
+  - `write_file` confirmation and transcript diff previews show a real
+    red/green diff against the existing file when overwriting; new files show
+    green additions. Identical content and binary/large files are handled with
+    clear notes, and the overwrite diff is preserved in the persisted session.
   - Mutating/command tools (`write_file`, `edit_file`, `run_command`) require
     on-screen confirmation. Default policy is **Once per session**: the first
     code change asks for approval with **ALLOW SESSION (Enter)** and later edits
@@ -272,6 +289,10 @@ Features:
   - All tool paths are confined to the selected workspace; run-command output
     and file reads are bounded, and tool calls/results are saved in the workspace
     transcript and sent back as proper tool history on later turns.
+  - Long tool results are collapsed by default to keep the transcript compact.
+    Press **Ctrl+O** to expand/collapse all tool output, or click a tool result
+    panel to toggle that individual result. Collapsed results show a hint with
+    the remaining line count.
   - Up to 12 agent turns are allowed per prompt to prevent runaway loops.
 
 

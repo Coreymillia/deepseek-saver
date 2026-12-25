@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -483,6 +484,74 @@ TOOL_EXECUTORS = {
 }
 
 
+MAX_WRITE_DIFF_LINES = 40
+
+
+def write_file_diff(workspace: str, raw_path, content) -> list[dict]:
+    """Return display-friendly diff entries for a write_file operation."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return [{"text": "(missing path)", "kind": "ctx"}]
+    if not isinstance(content, str):
+        return [{"text": "(content must be a string)", "kind": "ctx"}]
+    try:
+        path, _rel = _resolve_path(workspace, raw_path)
+    except ValueError as exc:
+        return [{"text": f"(diff unavailable: {exc})", "kind": "ctx"}]
+    new_lines = content.splitlines()
+    if not path.exists():
+        entries = [
+            {"text": "+" + line, "kind": "add"} for line in new_lines[:30]
+        ]
+        if len(new_lines) > 30:
+            entries.append(
+                {
+                    "text": f"… ({len(new_lines) - 30} more added lines)",
+                    "kind": "ctx",
+                }
+            )
+        if not entries:
+            entries = [{"text": "+ (empty file)", "kind": "add"}]
+        return entries
+    if not path.is_file():
+        return [{"text": "(target is a directory)", "kind": "ctx"}]
+    try:
+        if path.stat().st_size > 200_000:
+            return [
+                {
+                    "text": "(existing file is too large to diff; content will be replaced)",
+                    "kind": "ctx",
+                }
+            ]
+        old_text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return [{"text": f"(diff unavailable: {exc})", "kind": "ctx"}]
+    if "\x00" in old_text:
+        return [{"text": "(existing file looks binary; diff unavailable)", "kind": "ctx"}]
+    old_lines = old_text.splitlines()
+    if old_lines == new_lines:
+        return [{"text": "(no changes — content matches existing file)", "kind": "ctx"}]
+    diff = list(
+        difflib.unified_diff(old_lines, new_lines, lineterm="", n=2)
+    )
+    entries: list[dict] = []
+    for line in diff:
+        if line.startswith("---") or line.startswith("+++"):
+            continue
+        if line.startswith("@@"):
+            kind = "hunk"
+        elif line.startswith("-"):
+            kind = "del"
+        elif line.startswith("+"):
+            kind = "add"
+        else:
+            kind = "ctx"
+        entries.append({"text": line, "kind": kind})
+        if len(entries) >= MAX_WRITE_DIFF_LINES:
+            entries.append({"text": "… (diff truncated)", "kind": "ctx"})
+            break
+    return entries or [{"text": "(no changes)", "kind": "ctx"}]
+
+
 def execute_tool(name: str, args: dict, workspace: str, cancel_event=None) -> str:
     executor = TOOL_EXECUTORS.get(name)
     if executor is None:
@@ -526,16 +595,29 @@ def summarize_tool_call(name: str, args: dict) -> str:
     return f"{name}(...)"
 
 
-def confirmation_preview(name: str, args: dict) -> list[str]:
+def confirmation_preview(name: str, args: dict, workspace: str | None = None) -> list[str]:
     lines: list[str] = []
     if name == "write_file":
         path = args.get("path", "")
         content = str(args.get("content", ""))
-        lines.append(f"Write file: {path}")
+        exists = False
+        if workspace:
+            try:
+                target, _rel = _resolve_path(workspace, path)
+                exists = target.exists() and target.is_file()
+            except ValueError:
+                exists = False
+        lines.append(
+            ("Overwrite existing file: " if exists else "Create new file: ")
+            + str(path)
+        )
         lines.append(f"Content: {len(content)} chars")
-        if content:
+        lines.append("")
+        if workspace:
+            for entry in write_file_diff(workspace, path, content):
+                lines.append("  " + entry.get("text", "")[:300])
+        elif content:
             preview_lines = content.splitlines()
-            lines.append("")
             for line in preview_lines[:8]:
                 lines.append(line[:200])
             if len(preview_lines) > 8:

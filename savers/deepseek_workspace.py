@@ -216,6 +216,7 @@ class DeepSeekWorkspace:
         self._tool_running = False
         self._tool_running_name = ""
         self._tool_cancel_event = None
+        self._pending_tool_diffs: dict[str, list[dict]] = {}
         self._follow_bottom = False
         self._agent_done = False
         self._agent_done_text = "Done"
@@ -237,7 +238,9 @@ class DeepSeekWorkspace:
         self._selecting = False
         self._selection_start: tuple[int, int] | None = None
         self._selection_end: tuple[int, int] | None = None
+        self._selection_click_pos: tuple[int, int] | None = None
         self._transcript_lines: list[dict] = []
+        self._tool_block_rects: list[tuple[pygame.Rect, dict]] = []
 
         self._fonts: dict[tuple[int, bool, bool], object] = {}
         self.bg = self._build_background()
@@ -301,6 +304,8 @@ class DeepSeekWorkspace:
         self.transcript_bottom = self.input_rect.y - max(6, int(8 * self.scale))
 
         self.theme_rect = pygame.Rect(0, 0, 0, 0)
+        self.sessions_rect = pygame.Rect(0, 0, 0, 0)
+        self.new_session_rect = pygame.Rect(0, 0, 0, 0)
         self.reasoning_rect = pygame.Rect(0, 0, 0, 0)
         self.model_rect = pygame.Rect(0, 0, 0, 0)
         self.mode_rect = pygame.Rect(0, 0, 0, 0)
@@ -344,6 +349,12 @@ class DeepSeekWorkspace:
         self._picker_rows: list[tuple[pygame.Rect, int]] = []
         self._picker_visible = 5
         self._picker_panel = pygame.Rect(0, 0, 0, 0)
+        self.session_overlay_open = False
+        self._session_rows: list[tuple[pygame.Rect, str]] = []
+        self._session_list_scroll = 0
+        self._session_visible_rows = 5
+        self._session_overlay_panel = pygame.Rect(0, 0, 0, 0)
+        self.session = None
 
         self._load_workspace_entry()
         self._update_button_rects()
@@ -431,32 +442,41 @@ class DeepSeekWorkspace:
         self.theme_rect = pygame.Rect(
             theme_right - theme_w, theme_y, theme_w, self.row2_button_h
         )
+        sessions_label = "SESSIONS"
+        sessions_w = max(
+            64,
+            (self.button_font.size(sessions_label)[0] if self.button_font else 54)
+            + pad * 2,
+        )
+        sessions_right = self.theme_rect.x - gap
+        self.sessions_rect = pygame.Rect(
+            sessions_right - sessions_w, theme_y, sessions_w, self.row2_button_h
+        )
+        new_label = "NEW"
+        new_w = max(
+            42,
+            (self.button_font.size(new_label)[0] if self.button_font else 28)
+            + pad * 2,
+        )
+        new_right = self.sessions_rect.x - gap
+        self.new_session_rect = pygame.Rect(
+            new_right - new_w, theme_y, new_w, self.row2_button_h
+        )
 
     def _load_workspace_entry(self) -> None:
         self.entry = workspace_store.set_active_workspace(self.store, self.workspace)
+        self.session = workspace_store.get_active_session(self.entry)
         self.mode = self.entry.get("mode", "agent")
         if self.mode not in ("agent", "shell"):
             self.mode = "agent"
         self.history = list(self.entry.get("history", []))
         self.history_index = len(self.history)
         self.history_draft = ""
-        self.messages = []
-        for msg in self.entry.get("messages", []):
-            role = msg.get("role")
-            content = msg.get("content")
-            if role not in ("user", "assistant", "shell", "output", "error", "system", "tool"):
-                continue
-            if not isinstance(content, str):
-                continue
-            extra = {}
-            if role == "assistant" and isinstance(msg.get("tool_calls"), list):
-                extra["tool_calls"] = msg["tool_calls"]
-            if role == "tool":
-                extra["tool_call_id"] = msg.get("tool_call_id", "")
-                extra["name"] = msg.get("name", "")
-            if content or extra.get("tool_calls"):
-                self._add_message(role, content, persist=False, **extra)
+        self._load_session_messages()
         self.input_text = ""
+        self._agent_done = False
+        self.session_overlay_open = False
+        self._session_rows = []
         self._reset_scroll(to_bottom=bool(self.messages))
 
     # --- message layout ---
@@ -498,15 +518,17 @@ class DeepSeekWorkspace:
             "system",
             "tool",
         }
-        if persist and role in valid_roles:
-            entry_messages = self.entry.setdefault("messages", [])
+        if persist and role in valid_roles and self.session is not None:
+            session_messages = self.session.setdefault("messages", [])
             entry_msg = {"role": role, "content": content}
-            for key in ("tool_calls", "tool_call_id", "name"):
+            for key in ("tool_calls", "tool_call_id", "name", "write_diff"):
                 if key in extra:
                     entry_msg[key] = extra[key]
-            entry_messages.append(entry_msg)
+            session_messages.append(entry_msg)
             msg["_entry_msg"] = entry_msg
-            self.entry["updated"] = time.time()
+            now = time.time()
+            self.session["updated"] = now
+            self.entry["updated"] = now
             if save:
                 workspace_store.save_store(self.store)
         return msg
@@ -618,9 +640,11 @@ class DeepSeekWorkspace:
             self._stream_session_msg["content"] = content
         else:
             entry_msg = {"role": "assistant", "content": content}
-            self.entry.setdefault("messages", []).append(entry_msg)
+            self.session.setdefault("messages", []).append(entry_msg)
             self._stream_session_msg = entry_msg
-        self.entry["updated"] = time.time()
+        now = time.time()
+        self.session["updated"] = now
+        self.entry["updated"] = now
         workspace_store.save_store(self.store)
 
     def _flush_stream_partial(self) -> None:
@@ -651,6 +675,7 @@ class DeepSeekWorkspace:
         self._last_stream_save = 0.0
         self._pending_tool_calls = []
         self._pending_tool_index = 0
+        self._pending_tool_diffs = {}
         cancel_event = self._tool_cancel_event
         if cancel_event is not None:
             cancel_event.set()
@@ -777,6 +802,7 @@ class DeepSeekWorkspace:
             tokens["total"],
         )
         self.entry = workspace_store.get_entry(self.store, self.workspace)
+        self.session = workspace_store.get_active_session(self.entry)
 
     def _finalize_assistant_message(
         self, text: str, tool_calls: list[dict] | None = None
@@ -798,14 +824,16 @@ class DeepSeekWorkspace:
         entry_msg = self._stream_session_msg or msg.get("_entry_msg")
         if entry_msg is None:
             entry_msg = {"role": "assistant", "content": text}
-            self.entry.setdefault("messages", []).append(entry_msg)
+            self.session.setdefault("messages", []).append(entry_msg)
             msg["_entry_msg"] = entry_msg
         entry_msg["content"] = text
         if tool_calls:
             entry_msg["tool_calls"] = list(tool_calls)
         else:
             entry_msg.pop("tool_calls", None)
-        self.entry["updated"] = time.time()
+        now = time.time()
+        self.session["updated"] = now
+        self.entry["updated"] = now
         workspace_store.save_store(self.store)
         return msg
 
@@ -972,6 +1000,7 @@ class DeepSeekWorkspace:
             existing_results.add(call_id)
         self._pending_tool_calls = []
         self._pending_tool_index = 0
+        self._pending_tool_diffs = {}
         self._confirm = None
         self._tool_running = False
         self._tool_running_name = ""
@@ -995,12 +1024,19 @@ class DeepSeekWorkspace:
             return ("Running command...", GOLD)
         return None
 
-    def _append_tool_result(self, call_id: str, name: str, content: str) -> None:
+    def _append_tool_result(
+        self,
+        call_id: str,
+        name: str,
+        content: str,
+        extra: dict | None = None,
+    ) -> None:
         if not isinstance(content, str) or not content:
             content = "(empty result)"
-        self._add_message(
-            "tool", content, tool_call_id=call_id, name=name
-        )
+        kwargs = {"tool_call_id": call_id, "name": name}
+        if extra:
+            kwargs.update(extra)
+        self._add_message("tool", content, **kwargs)
 
     def _process_next_tool_call(self) -> None:
         if self._pending_tool_index >= len(self._pending_tool_calls):
@@ -1033,15 +1069,23 @@ class DeepSeekWorkspace:
             self._pending_tool_index += 1
             self._process_next_tool_call()
             return
+        if name == "write_file":
+            entries = workspace_tools.write_file_diff(
+                self.workspace, args.get("path"), args.get("content")
+            )
+            call["_pending_diff"] = entries
+            self._pending_tool_diffs[call_id] = entries
         if workspace_tools.tool_requires_confirmation(name):
-            if self.confirm_mode == "once" and self.entry.get("code_confirmed"):
+            if self.confirm_mode == "once" and self.session.get("code_confirmed"):
                 self._start_tool_execution(call_id, name, args)
                 return
             self._confirm = {
                 "call_id": call_id,
                 "name": name,
                 "args": args,
-                "preview": workspace_tools.confirmation_preview(name, args),
+                "preview": workspace_tools.confirmation_preview(
+                    name, args, workspace=self.workspace
+                ),
                 "session_prompt": self.confirm_mode == "once",
             }
             return
@@ -1081,13 +1125,16 @@ class DeepSeekWorkspace:
             if (
                 self.confirm_mode == "once"
                 and workspace_tools.tool_requires_confirmation(name)
-                and not self.entry.get("code_confirmed")
+                and not self.session.get("code_confirmed")
             ):
-                self.entry["code_confirmed"] = True
-                self.entry["updated"] = time.time()
+                now = time.time()
+                self.session["code_confirmed"] = True
+                self.session["updated"] = now
+                self.entry["updated"] = now
                 workspace_store.save_store(self.store)
             self._start_tool_execution(call_id, name, args)
         else:
+            self._pending_tool_diffs.pop(call_id, None)
             self._append_tool_result(
                 call_id, name, "Tool execution denied by the user."
             )
@@ -1218,14 +1265,16 @@ class DeepSeekWorkspace:
                     self._layout_message(out_msg)
                 if out_msg["content"].strip():
                     entry_msg = {"role": "output", "content": out_msg["content"]}
-                    self.entry.setdefault("messages", []).append(entry_msg)
+                    self.session.setdefault("messages", []).append(entry_msg)
                     out_msg["_entry_msg"] = entry_msg
                 else:
                     try:
                         self.messages.remove(out_msg)
                     except ValueError:
                         pass
-                self.entry["updated"] = time.time()
+                now = time.time()
+                self.session["updated"] = now
+                self.entry["updated"] = now
                 workspace_store.save_store(self.store)
             self._shell_output_msg = None
             self._shell_thread = None
@@ -1667,6 +1716,7 @@ class DeepSeekWorkspace:
         self._selecting = True
         self._selection_start = point
         self._selection_end = point
+        self._selection_click_pos = pos
 
     def _update_selection(self, pos) -> None:
         if not self._selecting:
@@ -1691,18 +1741,57 @@ class DeepSeekWorkspace:
         parts.append(lines[el]["text"][:ec])
         return "\n".join(parts)
 
+    def _toggle_tool_expansion(self, msg: dict) -> None:
+        old_blocks = self._build_blocks()
+        old_offset = self._resolve_scroll_offset(old_blocks)
+        old_y = self._message_y(old_blocks, msg)
+        msg["_expanded"] = not bool(msg.get("_expanded"))
+        new_blocks = self._build_blocks()
+        new_y = self._message_y(new_blocks, msg)
+        if old_y is not None and new_y is not None:
+            normal_max = max(
+                0, self._content_height(new_blocks) - self._view_height()
+            )
+            new_offset = old_offset + (new_y - old_y)
+            self.scroll_offset = max(0.0, min(float(normal_max), new_offset))
+            self._follow_bottom = False
+            self._scroll_anchor_msg = None
+            self._anchor_screen_y = 0.0
+
+    def _toggle_all_tool_expansion(self) -> None:
+        tool_msgs = [
+            msg for msg in self.messages if msg.get("role") == "tool"
+        ]
+        if not tool_msgs:
+            return
+        expand = any(not msg.get("_expanded") for msg in tool_msgs)
+        for msg in tool_msgs:
+            msg["_expanded"] = expand
+        self._notice_message(
+            "Tool output expanded" if expand else "Tool output collapsed"
+        )
+
     def _finish_selection(self) -> None:
         if not self._selecting:
             return
         self._selecting = False
-        text = self._selected_text()
+        bounds = self._selection_bounds()
+        click_pos = self._selection_click_pos
+        dragged = bounds is not None and bounds[0] != bounds[1]
+        text = self._selected_text() if dragged else ""
         self._selection_start = None
         self._selection_end = None
-        if text and text.strip():
+        self._selection_click_pos = None
+        if dragged and text and text.strip():
             if clipboard.write_clipboard(text):
                 self._notice_message(f"Copied {len(text)} chars")
             else:
                 self._notice_message("Clipboard write failed")
+        elif not dragged and click_pos is not None:
+            for rect, msg in self._tool_block_rects:
+                if rect.collidepoint(click_pos):
+                    self._toggle_tool_expansion(msg)
+                    break
 
     def _copy_current_text(self) -> None:
         if self.input_text:
@@ -1720,6 +1809,127 @@ class DeepSeekWorkspace:
                     self._notice_message("Clipboard write failed")
                 return
         self._notice_message("Nothing to copy")
+
+    # --- workspace sessions ---
+    def _load_session_messages(self) -> None:
+        self.messages = []
+        for msg in self.session.get("messages", []) if self.session else []:
+            role = msg.get("role")
+            content = msg.get("content")
+            if role not in (
+                "user",
+                "assistant",
+                "shell",
+                "output",
+                "error",
+                "system",
+                "tool",
+            ):
+                continue
+            if not isinstance(content, str):
+                continue
+            extra = {}
+            if role == "assistant" and isinstance(msg.get("tool_calls"), list):
+                extra["tool_calls"] = msg["tool_calls"]
+            if role == "tool":
+                extra["tool_call_id"] = msg.get("tool_call_id", "")
+                extra["name"] = msg.get("name", "")
+                if isinstance(msg.get("write_diff"), list):
+                    extra["write_diff"] = msg["write_diff"]
+            if content or extra.get("tool_calls"):
+                self._add_message(role, content, persist=False, **extra)
+
+    def _new_session(self) -> None:
+        self._cancel_pending()
+        if self._shell_running or self._shell_output_msg is not None:
+            self._cancel_shell(wait=True)
+            self._drain_shell_updates()
+        self.session = workspace_store.create_session(
+            self.store, self.workspace
+        )
+        self.entry = workspace_store.get_entry(self.store, self.workspace)
+        self.session = workspace_store.get_active_session(self.entry)
+        self.messages = []
+        self.input_text = ""
+        self._agent_done = False
+        self._confirm = None
+        self._close_sessions_overlay()
+        self._reset_scroll(False)
+        self._notice_message("Started a new session")
+
+    def _resume_session(self, session_id: str) -> None:
+        if self.session is not None and session_id == self.session.get("id"):
+            self._close_sessions_overlay()
+            return
+        self._cancel_pending()
+        if self._shell_running or self._shell_output_msg is not None:
+            self._cancel_shell(wait=True)
+            self._drain_shell_updates()
+        session = workspace_store.set_active_session(
+            self.store, self.workspace, session_id
+        )
+        if session is None:
+            return
+        self.session = session
+        self.entry = workspace_store.get_entry(self.store, self.workspace)
+        self._load_session_messages()
+        self.input_text = ""
+        self._agent_done = False
+        self._confirm = None
+        self._close_sessions_overlay()
+        self._reset_scroll(True)
+        self._notice_message(
+            f"Loaded: {workspace_store.session_title(session)}"
+        )
+
+    def _open_sessions_overlay(self) -> None:
+        self.session_overlay_open = True
+        self._session_list_scroll = 0
+        self._session_rows = []
+
+    def _close_sessions_overlay(self) -> None:
+        self.session_overlay_open = False
+        self._session_rows = []
+
+    def _scroll_sessions(self, delta: int) -> None:
+        sessions = self.entry.get("sessions", []) if self.entry else []
+        visible = max(1, self._session_visible_rows)
+        max_scroll = max(0, len(sessions) - visible)
+        self._session_list_scroll = max(
+            0, min(max_scroll, self._session_list_scroll + int(delta))
+        )
+
+    def _handle_session_overlay_event(self, event) -> bool:
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE:
+                self._close_sessions_overlay()
+                return False
+            if event.key == pygame.K_UP:
+                self._scroll_sessions(-1)
+                return False
+            if event.key == pygame.K_DOWN:
+                self._scroll_sessions(1)
+                return False
+            if event.key == pygame.K_PAGEUP:
+                self._scroll_sessions(-max(1, self._session_visible_rows - 1))
+                return False
+            if event.key == pygame.K_PAGEDOWN:
+                self._scroll_sessions(max(1, self._session_visible_rows - 1))
+                return False
+            return False
+        if event.type == getattr(pygame, "MOUSEWHEEL", -1):
+            if getattr(event, "y", 0):
+                self._scroll_sessions(-int(event.y))
+            return False
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            for rect, session_id in self._session_rows:
+                if rect.collidepoint(event.pos):
+                    self._resume_session(session_id)
+                    return False
+            if not self._session_overlay_panel.collidepoint(event.pos):
+                self._close_sessions_overlay()
+            return False
+        return False
 
     # --- actions / commands ---
     def _notice_message(self, text: str, seconds: float = 2.5) -> None:
@@ -1785,7 +1995,8 @@ class DeepSeekWorkspace:
             help_text = (
                 "Commands:\n"
                 "  /help       show this help\n"
-                "  /clear      start a fresh session in this workspace\n"
+                "  /new, /clear  start a new workspace session (old sessions stay saved)\n"
+                "  /sessions   open saved session list\n"
                 "  /mode       toggle AGENT / SHELL mode\n"
                 "  /model [id] switch or show DeepSeek model (deepseek-flash, deepseek-v4-pro)\n"
                 "  /reasoning [off|low|high|max]  show or set workspace reasoning\n"
@@ -1794,6 +2005,7 @@ class DeepSeekWorkspace:
                 "  /workspace, /files  open workspace picker and file browser\n"
                 "  Ctrl+C      cancel a running agent request or shell command\n"
                 "              (copies prompt/last reply when idle)\n"
+                "  Ctrl+O      expand/collapse tool output (or click a tool result)\n"
                 "  Esc         exit workspace\n"
                 "AGENT mode can use read-only tools directly; file edits and shell commands "
                 "require confirmation. Tip: prefix a prompt with ! to run a shell command."
@@ -1801,16 +2013,10 @@ class DeepSeekWorkspace:
             self._add_message("system", help_text)
             return True
         if cmd in ("/clear", "/new"):
-            self._cancel_pending()
-            if self._shell_running or self._shell_output_msg is not None:
-                self._cancel_shell(wait=True)
-                self._drain_shell_updates()
-            self.entry = workspace_store.reset_entry(self.store, self.workspace)
-            self.messages = []
-            self.input_text = ""
-            self._agent_done = False
-            self._reset_scroll(False)
-            self._notice_message("Started a new session")
+            self._new_session()
+            return True
+        if cmd == "/sessions":
+            self._open_sessions_overlay()
             return True
         if cmd == "/mode":
             self._toggle_mode()
@@ -1972,6 +2178,8 @@ class DeepSeekWorkspace:
             return self._handle_confirm_event(event)
         if self.picker_open:
             return self._handle_picker_event(event)
+        if self.session_overlay_open:
+            return self._handle_session_overlay_event(event)
 
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
@@ -1984,6 +2192,9 @@ class DeepSeekWorkspace:
                     self._cancel_agent()
                 else:
                     self._copy_current_text()
+                return False
+            if event.key == pygame.K_o and (mod & pygame.KMOD_CTRL):
+                self._toggle_all_tool_expansion()
                 return False
             if (event.key == pygame.K_v and (mod & pygame.KMOD_CTRL)) or event.unicode == "\x16":
                 clip = self._read_clipboard()
@@ -2076,6 +2287,12 @@ class DeepSeekWorkspace:
                 if self.theme_rect.collidepoint(event.pos):
                     self._cycle_theme()
                     return False
+                if self.new_session_rect.collidepoint(event.pos):
+                    self._new_session()
+                    return False
+                if self.sessions_rect.collidepoint(event.pos):
+                    self._open_sessions_overlay()
+                    return False
                 if (
                     self.transcript_top <= event.pos[1] <= self.transcript_bottom
                     and self.margin_x <= event.pos[0] <= self.width - self.margin_x
@@ -2103,7 +2320,12 @@ class DeepSeekWorkspace:
             self._tool_running_name = ""
             self._tool_cancel_event = None
             call_id, name, content = tool_item
-            self._append_tool_result(call_id, name, content)
+            extra = {}
+            if name == "write_file":
+                diff_entries = self._pending_tool_diffs.pop(call_id, None)
+                if diff_entries and content.startswith("Wrote "):
+                    extra["write_diff"] = diff_entries
+            self._append_tool_result(call_id, name, content, extra=extra)
             self._pending_tool_index += 1
             self._process_next_tool_call()
         self._drain_shell_updates()
@@ -2158,7 +2380,7 @@ class DeepSeekWorkspace:
         )
         # Row 2: workspace path, theme selector, context usage.
         model = get_model(self.model_id)
-        context_tokens = int(self.entry.get("context_tokens", 0) or 0)
+        context_tokens = int(self.session.get("context_tokens", 0) or 0) if self.session else 0
         context_window = int(model.get("context_window", 1_000_000))
         pct = (context_tokens / context_window * 100.0) if context_window else 0.0
         pct_text = f"{pct:.1f}%" if pct < 10 else f"{pct:.0f}%"
@@ -2177,13 +2399,20 @@ class DeepSeekWorkspace:
                 ),
             )
         if self.path_font is not None:
-            max_w = max(40, self.theme_rect.x - max(8, int(12 * self.scale)) - self.margin_x)
+            max_w = max(
+                40,
+                self.new_session_rect.x
+                - max(8, int(12 * self.scale))
+                - self.margin_x,
+            )
             path_text = self._truncate(
                 self._display_path(self.workspace), self.path_font, max_w
             )
             rendered = self.path_font.render(path_text, True, TEXT)
             path_y = self.row2_y + (self.row2_h - rendered.get_height()) // 2
             surface.blit(rendered, (self.margin_x, path_y))
+        self._draw_button(surface, self.new_session_rect, "NEW")
+        self._draw_button(surface, self.sessions_rect, "SESSIONS")
         self._draw_button(
             surface,
             self.theme_rect,
@@ -2224,7 +2453,13 @@ class DeepSeekWorkspace:
             return "✓", DONE_FG, DONE_TEXT
         return "·", DIM, DIM
 
-    def _tool_display_content(self, content: str) -> str:
+    @staticmethod
+    def _tool_content_truncated(content: str) -> bool:
+        return len(content.splitlines()) > 24 or len(content) > 2400
+
+    def _tool_display_content(self, content: str, expanded: bool = False) -> str:
+        if expanded:
+            return content
         lines = content.splitlines()
         if len(lines) > 24 or len(content) > 2400:
             shown = "\n".join(lines[:24])
@@ -2232,7 +2467,7 @@ class DeepSeekWorkspace:
                 shown = shown[:2400]
             omitted = max(0, len(lines) - 24)
             if omitted:
-                shown += f"\n… ({omitted} more lines; full result sent to DeepSeek)"
+                shown += f"\n… ({omitted} more lines)"
             else:
                 shown += "\n… (result truncated in view)"
             return shown
@@ -2290,6 +2525,23 @@ class DeepSeekWorkspace:
                 )
             return out
         return []
+
+    @staticmethod
+    def _style_diff_entries(entries: list[dict]) -> list[tuple[str, dict]]:
+        out: list[tuple[str, dict]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            text = entry.get("text", "")
+            kind = entry.get("kind")
+            if kind == "add":
+                style = {"fg": DIFF_ADD_FG, "bg": DIFF_ADD_BG}
+            elif kind == "del":
+                style = {"fg": DIFF_DEL_FG, "bg": DIFF_DEL_BG}
+            else:
+                style = {"fg": DIM}
+            out.append((text, style))
+        return out
 
     def _build_blocks(self) -> list[dict]:
         blocks: list[dict] = []
@@ -2358,12 +2610,31 @@ class DeepSeekWorkspace:
                             result_content.startswith("Wrote ")
                             or result_content.startswith("Edited ")
                         )
+                        diff_lines = []
                         if result_msg is None or success:
-                            diff_lines = self._tool_diff_lines(name, args)
-                            if diff_lines:
-                                for text, style in diff_lines:
-                                    lines.append(text)
-                                    line_styles.append(style)
+                            if name == "edit_file":
+                                diff_lines = self._tool_diff_lines(name, args)
+                            elif name == "write_file":
+                                if result_msg is None:
+                                    entries = call.get("_pending_diff")
+                                    if not isinstance(entries, list):
+                                        entries = workspace_tools.write_file_diff(
+                                            self.workspace,
+                                            args.get("path"),
+                                            args.get("content"),
+                                        )
+                                        call["_pending_diff"] = entries
+                                    diff_lines = self._style_diff_entries(entries)
+                                else:
+                                    stored = result_msg.get("write_diff")
+                                    if isinstance(stored, list) and stored:
+                                        diff_lines = self._style_diff_entries(stored)
+                                    else:
+                                        diff_lines = self._tool_diff_lines(name, args)
+                        if diff_lines:
+                            for text, style in diff_lines:
+                                lines.append(text)
+                                line_styles.append(style)
                         blocks.append(
                             {
                                 "msg": msg,
@@ -2376,13 +2647,26 @@ class DeepSeekWorkspace:
                             }
                         )
             elif role == "tool":
-                display = self._tool_display_content(
-                    msg.get("content", "") or "(empty result)"
-                )
+                raw_content = msg.get("content", "") or "(empty result)"
+                expanded = bool(msg.get("_expanded"))
+                display = self._tool_display_content(raw_content, expanded)
+                lines = self._wrap_terminal(display)
+                line_styles = None
+                if self._tool_content_truncated(raw_content):
+                    hint = (
+                        "Click or Ctrl+O to collapse"
+                        if expanded
+                        else "Click or Ctrl+O to expand"
+                    )
+                    lines.append(hint)
+                    line_styles = [{} for _ in range(len(lines) - 1)] + [
+                        {"fg": DIM}
+                    ]
                 blocks.append(
                     {
                         "msg": msg,
-                        "lines": self._wrap_terminal(display),
+                        "lines": lines,
+                        "line_styles": line_styles,
                         "role": "tool",
                         "pad_y": pad_panel,
                         "bg": TOOL_RESULT_BG,
@@ -2476,7 +2760,7 @@ class DeepSeekWorkspace:
             "Workspace ready.",
             "Type a prompt for DeepSeek, or click MODE to switch to SHELL and run commands.",
             "Use WORKSPACE (or /workspace) to choose another folder.",
-            "↑/↓ history · PgUp/PgDn scroll · Enter send · Ctrl+C stop · Esc exit",
+            "↑/↓ history · PgUp/PgDn scroll · Enter send · Ctrl+C stop · Ctrl+O expand · Esc exit",
         ]
         lines: list[str] = []
         max_cols = max(20, (self.width - self.margin_x * 2) // self.char_w)
@@ -2506,6 +2790,7 @@ class DeepSeekWorkspace:
         view_h = self._view_height()
         blocks = self._build_blocks()
         self._transcript_lines = []
+        self._tool_block_rects = []
         if not blocks:
             self._draw_empty_state(surface)
             return
@@ -2542,6 +2827,10 @@ class DeepSeekWorkspace:
                         pygame.draw.rect(
                             surface, bg, panel_rect, border_radius=panel_radius
                         )
+                        if role == "tool":
+                            self._tool_block_rects.append(
+                                (panel_rect, block.get("msg"))
+                            )
                     if border is not None:
                         panel_rect = pygame.Rect(
                             panel_left, y, panel_width, block_h
@@ -2694,8 +2983,8 @@ class DeepSeekWorkspace:
     def _draw_footer(self, surface) -> None:
         if self.mono_small is None:
             return
-        usage = self.entry.get("usage", {})
-        total = self.entry.get("cost", 0.0)
+        usage = self.session.get("usage", {}) if self.session else {}
+        total = self.session.get("cost", 0.0) if self.session else 0.0
         footer = (
             f"IN {format_tokens(usage.get('input', 0))}  "
             f"OUT {format_tokens(usage.get('output', 0))}  "
@@ -2742,6 +3031,142 @@ class DeepSeekWorkspace:
             peak_color=PEAK_COLOR,
             halo_color=BG_TOP,
         )
+
+    def _draw_sessions_overlay(self, surface) -> None:
+        dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        dim.fill(OVERLAY_DIM)
+        surface.blit(dim, (0, 0))
+        margin_y = max(16, int(self.height * 0.055))
+        panel = pygame.Rect(
+            self.margin_x,
+            margin_y,
+            self.width - self.margin_x * 2,
+            self.height - margin_y * 2,
+        )
+        self._session_overlay_panel = panel
+        radius = max(8, int(14 * self.scale))
+        pygame.draw.rect(surface, PANEL_BG, panel, border_radius=radius)
+        pygame.draw.rect(
+            surface, LINE, panel, max(1, int(2 * self.scale)), border_radius=radius
+        )
+        title_font = self.title_font
+        title_h = 24
+        if title_font is not None:
+            rendered = title_font.render("WORKSPACE SESSIONS", True, ACCENT)
+            title_h = rendered.get_height()
+            surface.blit(
+                rendered,
+                (panel.x + self.pad_x * 2, panel.y + max(10, int(12 * self.scale))),
+            )
+        footer_h = 14
+        if self.mono_small is not None:
+            footer = "Click: open session   ↑/↓ or wheel: scroll   Esc: close"
+            rendered = self.mono_small.render(footer, True, DIM)
+            footer_h = rendered.get_height() + max(10, int(12 * self.scale))
+            surface.blit(
+                rendered,
+                (
+                    panel.x + self.pad_x * 2,
+                    panel.bottom - footer_h + max(2, int(4 * self.scale)),
+                ),
+            )
+        list_top = panel.y + max(10, int(12 * self.scale)) + title_h + max(
+            14, int(20 * self.scale)
+        )
+        list_bottom = panel.bottom - max(footer_h, 20) - max(4, int(6 * self.scale))
+        row_h = max(46, int(self.unit * 0.110))
+        visible = max(1, (list_bottom - list_top) // row_h)
+        self._session_visible_rows = visible
+        sessions = sorted(
+            self.entry.get("sessions", []) if self.entry else [],
+            key=lambda s: s.get("updated", 0),
+            reverse=True,
+        )
+        max_scroll = max(0, len(sessions) - visible)
+        self._session_list_scroll = max(
+            0, min(max_scroll, self._session_list_scroll)
+        )
+        self._session_rows = []
+        if not sessions:
+            if self.mono is not None:
+                rendered = self.mono.render("No saved sessions yet.", True, DIM)
+                surface.blit(
+                    rendered,
+                    rendered.get_rect(
+                        center=(panel.centerx, (list_top + list_bottom) // 2)
+                    ),
+                )
+            return
+        row_radius = max(5, int(8 * self.scale))
+        active_id = self.session.get("id") if self.session else None
+        for i in range(visible):
+            index = self._session_list_scroll + i
+            if index >= len(sessions):
+                break
+            session = sessions[index]
+            row_rect = pygame.Rect(
+                panel.x + self.pad_x,
+                list_top + i * row_h,
+                panel.width - self.pad_x * 2,
+                row_h - max(4, int(5 * self.scale)),
+            )
+            active = session.get("id") == active_id
+            pygame.draw.rect(
+                surface,
+                ROW_SELECTED if active else ROW_BG,
+                row_rect,
+                border_radius=row_radius,
+            )
+            if active:
+                pygame.draw.rect(
+                    surface,
+                    ACCENT,
+                    row_rect,
+                    max(1, int(1 * self.scale)),
+                    border_radius=row_radius,
+                )
+            title = workspace_store.session_title(session)
+            if self.mono is not None:
+                max_w = row_rect.width - self.pad_x * 2 - (66 if active else 0)
+                while len(title) > 4 and self.mono.size(title)[0] > max_w:
+                    title = title[:-4].rstrip() + "..."
+                rendered = self.mono.render(title, True, TEXT)
+                surface.blit(
+                    rendered,
+                    (
+                        row_rect.x + self.pad_x,
+                        row_rect.y + max(4, int(5 * self.scale)),
+                    ),
+                )
+            if active and self.mono_small is not None:
+                tag = self.mono_small.render("ACTIVE", True, ACCENT)
+                surface.blit(
+                    tag,
+                    (
+                        row_rect.right - self.pad_x - tag.get_width(),
+                        row_rect.y + max(5, int(7 * self.scale)),
+                    ),
+                )
+            if self.mono_small is not None:
+                updated = datetime.fromtimestamp(
+                    session.get("updated", time.time())
+                ).strftime("%Y-%m-%d %H:%M")
+                count = len(session.get("messages", []))
+                meta = (
+                    f"{updated} · {count} message"
+                    + ("" if count == 1 else "s")
+                )
+                rendered = self.mono_small.render(meta, True, DIM)
+                surface.blit(
+                    rendered,
+                    (
+                        row_rect.x + self.pad_x,
+                        row_rect.bottom
+                        - rendered.get_height()
+                        - max(3, int(4 * self.scale)),
+                    ),
+                )
+            self._session_rows.append((row_rect, session.get("id", "")))
 
     def _draw_picker(self, surface) -> None:
         dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
@@ -2989,10 +3414,12 @@ class DeepSeekWorkspace:
             for line in body_lines:
                 color = TEXT
                 stripped = line.strip()
-                if stripped.startswith("- "):
-                    color = ERROR_TEXT
-                elif stripped.startswith("+ "):
+                if stripped.startswith("-"):
+                    color = DIFF_DEL_FG
+                elif stripped.startswith("+"):
                     color = DIFF_ADD_FG
+                elif stripped.startswith("@@"):
+                    color = DIM
                 rendered = self.mono.render(line, True, color)
                 surface.blit(rendered, (x, y))
                 y += self.line_h
@@ -3052,3 +3479,5 @@ class DeepSeekWorkspace:
             self._draw_picker(surface)
         if self._confirm is not None:
             self._draw_confirm(surface)
+        if self.session_overlay_open:
+            self._draw_sessions_overlay(surface)
