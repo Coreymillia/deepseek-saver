@@ -13,7 +13,9 @@ import math
 import sys
 import threading
 import time
+import uuid
 from datetime import date, datetime, timezone
+from pathlib import Path
 
 import pygame
 
@@ -41,6 +43,12 @@ from groq_chat import (
     request_greeting as request_groq_greeting,
     stream_chat_request as stream_groq_chat_request,
 )
+from meta_images import (
+    DEFAULT_META_MODEL,
+    generate_meta_image,
+    meta_model_name,
+)
+from adventure_presets import split_illustrated_reply
 from overlay import draw_indicator_line, is_deepseek_peak
 
 ACCENT = (0, 191, 255)
@@ -146,6 +154,8 @@ class DeepSeekChat:
             self.api_key = cfg.get("deepseek_api_key", "")
             self.model = "deepseek-flash"
         self.thinking = cfg.get("deepseek_thinking", "off")
+        self.meta_api_key = cfg.get("meta_api_key", "")
+        self.meta_model = cfg.get("meta_model", DEFAULT_META_MODEL)
         self.holidays = set(cfg.get("deepseek_holidays", []))
         self.theme_id = ui_theme.normalize_theme(cfg.get("deepseek_theme"))
         apply_theme(self.theme_id)
@@ -162,6 +172,12 @@ class DeepSeekChat:
         self.time = 0.0
         self._result = None
         self._lock = threading.Lock()
+        self._image_results: list[tuple[dict, object]] = []
+        self._image_lock = threading.Lock()
+        self._image_cache: dict[tuple, object] = {}
+        self._image_hotspots: list[tuple[pygame.Rect, str]] = []
+        self._viewer_image: str | None = None
+        self._illustrated_confirmed = False
         self._request_seq = 0
         self._stream_buffer = ""
         self._stream_msg: dict | None = None
@@ -296,12 +312,24 @@ class DeepSeekChat:
                 and isinstance(msg.get("content"), str)
                 and msg.get("content")
             ):
-                self._add_message(
+                loaded_error = msg.get("image_error", "")
+                if (
+                    msg.get("image_prompt")
+                    and not msg.get("image_file")
+                    and not loaded_error
+                ):
+                    loaded_error = "Illustration was not generated."
+                ui_msg = self._add_message(
                     msg["role"],
                     msg["content"],
                     persist=False,
                     hidden=bool(msg.get("hidden")),
+                    image_prompt=msg.get("image_prompt", ""),
+                    image_file=msg.get("image_file", ""),
+                    image_error=loaded_error,
                 )
+                ui_msg["_session_entry"] = msg
+                ui_msg["_session_ref"] = self.session
         self.scroll_offset = float(self._max_scroll())
 
         if self.api_key and not self.messages:
@@ -328,6 +356,91 @@ class DeepSeekChat:
 
     def _start_initial_turn(self) -> None:
         self._start_request("greeting", self._request_greeting)
+
+    def _is_illustrated_mode(self) -> bool:
+        return bool(self.persona.get("image_per_turn", False))
+
+    def _before_submit(self) -> bool:
+        return True
+
+    def _stream_visible_content(self, raw: str) -> str:
+        if self._is_illustrated_mode():
+            visible, _prompt = split_illustrated_reply(raw, streaming=True)
+            return visible
+        return raw
+
+    def _sync_message_entry(self, msg: dict) -> None:
+        """Persist current image fields onto the message's session entry."""
+        entry = msg.get("_session_entry")
+        session = msg.get("_session_ref") or self.session
+        if entry is not None:
+            entry["content"] = msg.get("content", "")
+            for key in ("image_prompt", "image_file", "image_error"):
+                value = msg.get(key)
+                if isinstance(value, str) and value:
+                    entry[key] = value
+                else:
+                    entry.pop(key, None)
+        if session is not None:
+            session["updated"] = time.time()
+        chat_sessions.save_store(self.store, self.sessions_path)
+
+    def _apply_image_results(self) -> None:
+        with self._image_lock:
+            items = self._image_results
+            self._image_results = []
+        for msg, result in items:
+            msg.pop("image_pending", None)
+            if result.ok and result.image_path is not None:
+                msg["image_file"] = Path(result.image_path).name
+                msg.pop("image_error", None)
+            else:
+                msg["image_error"] = result.message or "Image generation failed."
+            self._sync_message_entry(msg)
+
+    def _start_adventure_image(self, msg: dict, prompt: str) -> None:
+        if not self.meta_api_key:
+            msg["image_error"] = (
+                "Meta API key is not configured. Run 'system-screensaver settings' "
+                "→ Meta to add it."
+            )
+            self._sync_message_entry(msg)
+            return
+        msg["image_pending"] = True
+        self._sync_message_entry(msg)
+        appconfig.ensure_state_dir()
+        output_dir = appconfig.ADVENTURE_IMAGES_DIR
+        output_dir.mkdir(parents=True, exist_ok=True)
+        filename = (
+            f"adventure-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}.jpg"
+        )
+        output_path = output_dir / filename
+        api_key = self.meta_api_key
+        model = self.meta_model
+
+        def worker() -> None:
+            try:
+                result = generate_meta_image(api_key, model, prompt, output_path)
+            except Exception as exc:  # noqa: BLE001 - network/image errors vary
+                from meta_images import ImageGenerationResult
+
+                result = ImageGenerationResult(False, f"Meta request failed: {exc}")
+            with self._image_lock:
+                self._image_results.append((msg, result))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _image_side(self) -> int:
+        view_h = max(80, self.chat_bottom - self.chat_top)
+        return max(120, min(256, int(self.width * 0.32), view_h - 20))
+
+    def _message_has_image_block(self, msg: dict) -> bool:
+        return bool(
+            msg.get("image_prompt")
+            or msg.get("image_file")
+            or msg.get("image_error")
+            or msg.get("image_pending")
+        )
 
     def _layout_theme_button(self) -> None:
         pad = max(7, int(9 * self.scale))
@@ -565,19 +678,40 @@ class DeepSeekChat:
         ) or [""]
 
     def _add_message(
-        self, role: str, content: str, persist: bool = True, hidden: bool = False
+        self,
+        role: str,
+        content: str,
+        persist: bool = True,
+        hidden: bool = False,
+        image_prompt: str = "",
+        image_file: str = "",
+        image_error: str = "",
     ) -> dict:
         msg = {"role": role, "content": content}
         if hidden:
             msg["hidden"] = True
+        if image_prompt:
+            msg["image_prompt"] = image_prompt
+        if image_file:
+            msg["image_file"] = image_file
+        if image_error:
+            msg["image_error"] = image_error
         self._layout_message(msg)
         self.messages.append(msg)
         if persist and role in ("user", "assistant") and self.session is not None:
             entry_msg = {"role": role, "content": content}
             if hidden:
                 entry_msg["hidden"] = True
+            if image_prompt:
+                entry_msg["image_prompt"] = image_prompt
+            if image_file:
+                entry_msg["image_file"] = image_file
+            if image_error:
+                entry_msg["image_error"] = image_error
             self.session.setdefault("messages", []).append(entry_msg)
             self.session["updated"] = time.time()
+            msg["_session_entry"] = entry_msg
+            msg["_session_ref"] = self.session
             chat_sessions.save_store(self.store, self.sessions_path)
         return msg
 
@@ -589,23 +723,35 @@ class DeepSeekChat:
         self._stream_session_msg = None
         self._last_stream_save = 0.0
 
-    def _persist_stream_partial(self, text: str) -> None:
+    def _persist_stream_partial(
+        self, text: str, image_prompt: str | None = None
+    ) -> None:
         content = text.strip()
-        if not content or self.session is None:
+        if (not content and not image_prompt) or self.session is None:
             return
         if self._stream_session_msg is not None:
             self._stream_session_msg["content"] = content
+            entry = self._stream_session_msg
         else:
-            msg = {"role": "assistant", "content": content}
-            self.session.setdefault("messages", []).append(msg)
-            self._stream_session_msg = msg
+            entry = {"role": "assistant", "content": content}
+            self.session.setdefault("messages", []).append(entry)
+            self._stream_session_msg = entry
+        if image_prompt is not None:
+            if image_prompt:
+                entry["image_prompt"] = image_prompt
+            else:
+                entry.pop("image_prompt", None)
+        if self._stream_msg is not None:
+            self._stream_msg["_session_entry"] = entry
+            self._stream_msg["_session_ref"] = self.session
         self.session["updated"] = time.time()
         chat_sessions.save_store(self.store, self.sessions_path)
 
     def _flush_stream_partial(self) -> None:
         with self._lock:
             buffered = self._stream_buffer
-        text = (buffered or self._stream_text).strip()
+        raw = buffered or self._stream_text
+        text = self._stream_visible_content(raw).strip()
         if text:
             self._persist_stream_partial(text)
 
@@ -722,19 +868,20 @@ class DeepSeekChat:
 
     def _apply_stream_buffer(self, buffer: str) -> None:
         self._stream_text = buffer
+        display = self._stream_visible_content(buffer)
+        if not display:
+            return
         if self._stream_msg is None:
-            if not buffer:
-                return
-            msg = {"role": "assistant", "content": buffer, "_streaming": True}
+            msg = {"role": "assistant", "content": display, "_streaming": True}
             self._layout_message(msg)
             self.messages.append(msg)
             self._stream_msg = msg
-        else:
-            self._stream_msg["content"] = buffer
+        elif self._stream_msg.get("content") != display:
+            self._stream_msg["content"] = display
             self._layout_message(self._stream_msg)
         now = time.monotonic()
-        if buffer.strip() and now - self._last_stream_save >= 0.5:
-            self._persist_stream_partial(buffer)
+        if display.strip() and now - self._last_stream_save >= 0.5:
+            self._persist_stream_partial(display)
             self._last_stream_save = now
 
     def _record_usage(self, result: GreetingResult, reply_text: str) -> None:
@@ -772,30 +919,58 @@ class DeepSeekChat:
 
     def _finish_stream(self, result: GreetingResult) -> None:
         result_text = (result.reply or "").strip()
-        streamed = self._stream_text.strip()
-        final_text = result_text or streamed
-        if result.ok and final_text:
-            if self._stream_msg is None:
-                self._add_message("assistant", final_text)
+        streamed_raw = self._stream_text.strip()
+        final_raw = result_text or streamed_raw
+        if result.ok and final_raw:
+            if self._is_illustrated_mode():
+                display_text, image_prompt = split_illustrated_reply(final_raw)
             else:
-                self._stream_msg["content"] = final_text
+                display_text, image_prompt = final_raw, ""
+            if self._stream_msg is None:
+                msg = self._add_message(
+                    "assistant",
+                    display_text,
+                    image_prompt=image_prompt,
+                )
+            else:
+                self._stream_msg["content"] = display_text
                 self._stream_msg.pop("_streaming", None)
+                if image_prompt:
+                    self._stream_msg["image_prompt"] = image_prompt
                 self._layout_message(self._stream_msg)
-                self._persist_stream_partial(final_text)
-            self._record_usage(result, final_text)
+                self._persist_stream_partial(
+                    display_text,
+                    image_prompt=image_prompt if image_prompt else None,
+                )
+                msg = self._stream_msg
+            self._record_usage(result, final_raw)
+            if self._is_illustrated_mode() and image_prompt:
+                self._start_adventure_image(msg, image_prompt)
         else:
             message = (
                 result.message
                 or f"{self.provider_name} response did not contain reply text"
             )
-            if streamed:
-                if self._stream_msg is not None:
-                    self._stream_msg["content"] = streamed
-                    self._stream_msg.pop("_streaming", None)
-                    self._layout_message(self._stream_msg)
+            if streamed_raw:
+                if self._is_illustrated_mode():
+                    display_streamed = split_illustrated_reply(
+                        streamed_raw, streaming=True
+                    )[0].strip()
                 else:
-                    self._add_message("assistant", streamed, persist=False)
-                self._persist_stream_partial(streamed)
+                    display_streamed = streamed_raw
+                if display_streamed:
+                    if self._stream_msg is not None:
+                        self._stream_msg["content"] = display_streamed
+                        self._stream_msg.pop("_streaming", None)
+                        self._layout_message(self._stream_msg)
+                        self._persist_stream_partial(display_streamed)
+                    else:
+                        self._add_message("assistant", display_streamed)
+                elif self._stream_msg is not None:
+                    try:
+                        self.messages.remove(self._stream_msg)
+                    except ValueError:
+                        pass
             elif self._stream_msg is not None:
                 try:
                     self.messages.remove(self._stream_msg)
@@ -803,13 +978,14 @@ class DeepSeekChat:
                     pass
             self._add_message("error", message)
             if result.usage is not None:
-                self._record_usage(result, streamed)
+                self._record_usage(result, streamed_raw)
             print(f"{self.provider_name} Chat: {message}", file=sys.stderr)
         self._reset_stream_state()
 
     def _new_session(self) -> None:
         self._cancel_pending()
         self.overlay_open = False
+        self._illustrated_confirmed = False
         self.session = chat_sessions.create_session(
             self.store, self.persona.get("id", ""), path=self.sessions_path
         )
@@ -831,6 +1007,7 @@ class DeepSeekChat:
             return
         self._cancel_pending()
         self.overlay_open = False
+        self._illustrated_confirmed = False
         self.session = session
         self._sync_identity_from_session(session)
         self.messages = []
@@ -840,12 +1017,24 @@ class DeepSeekChat:
                 and isinstance(msg.get("content"), str)
                 and msg.get("content")
             ):
-                self._add_message(
+                loaded_error = msg.get("image_error", "")
+                if (
+                    msg.get("image_prompt")
+                    and not msg.get("image_file")
+                    and not loaded_error
+                ):
+                    loaded_error = "Illustration was not generated."
+                ui_msg = self._add_message(
                     msg["role"],
                     msg["content"],
                     persist=False,
                     hidden=bool(msg.get("hidden")),
+                    image_prompt=msg.get("image_prompt", ""),
+                    image_file=msg.get("image_file", ""),
+                    image_error=loaded_error,
                 )
+                ui_msg["_session_entry"] = msg
+                ui_msg["_session_ref"] = self.session
         self.input_text = ""
         self._reset_typing_timer()
         self._reset_scroll(True)
@@ -856,6 +1045,8 @@ class DeepSeekChat:
         text = self.input_text.strip()
         if not text or self.busy or self.state == "unconfigured":
             return
+        if not self._before_submit():
+            return
         now = time.monotonic()
         wpm = self._compute_message_wpm(text, now)
         self._reset_typing_timer()
@@ -863,11 +1054,18 @@ class DeepSeekChat:
         user_msg = self._add_message("user", text)
         self._anchor_to_message_top(user_msg)
         self._record_wpm(wpm)
-        history = [
-            {"role": m["role"], "content": m["content"]}
-            for m in self.messages
-            if m["role"] in ("user", "assistant")
-        ]
+        history = []
+        for m in self.messages:
+            if m["role"] not in ("user", "assistant"):
+                continue
+            content = m["content"]
+            if m["role"] == "assistant" and m.get("image_prompt"):
+                content += (
+                    "\n<scene_image>"
+                    + str(m["image_prompt"])
+                    + "</scene_image>"
+                )
+            history.append({"role": m["role"], "content": content})
         self._start_stream_request(history)
 
     # --- scrolling ---
@@ -1003,6 +1201,19 @@ class DeepSeekChat:
     # --- saver loop interface ---
     def handle_event(self, event) -> bool:
         """Return True to exit the screensaver (Esc only)."""
+        if self._viewer_image is not None:
+            if event.type == pygame.KEYDOWN and event.key in (
+                pygame.K_ESCAPE,
+                pygame.K_RETURN,
+                pygame.K_KP_ENTER,
+                pygame.K_SPACE,
+            ):
+                self._viewer_image = None
+                return False
+            if event.type == pygame.MOUSEBUTTONDOWN:
+                self._viewer_image = None
+                return False
+            return False
         if self._idle_settings.open:
             return self._idle_settings.handle_event(event)
         if self.overlay_open:
@@ -1063,6 +1274,10 @@ class DeepSeekChat:
 
         if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
             if self.state != "unconfigured":
+                for rect, filename in self._image_hotspots:
+                    if rect.collidepoint(event.pos):
+                        self._viewer_image = filename
+                        return False
                 if self.new_rect.collidepoint(event.pos):
                     self._new_session()
                     return False
@@ -1082,6 +1297,7 @@ class DeepSeekChat:
     def update(self) -> None:
         self.time = time.monotonic() - self._started
         self._refresh_day()
+        self._apply_image_results()
         if self.state == "unconfigured":
             return
         with self._lock:
@@ -1228,8 +1444,41 @@ class DeepSeekChat:
     def _draw_header(self, surface) -> None:
         name = self.persona["name"].upper()
         name_width = 0
-        if self.header_font is not None:
-            rendered = self.header_font.render(name, True, ACCENT)
+        title_font = self.header_font
+        rendered = title_font.render(name, True, ACCENT) if title_font else None
+        if rendered is not None:
+            max_title_w = max(
+                60,
+                self._leftmost_header_button_x()
+                - self.margin_x
+                - max(8, int(10 * self.scale)),
+            )
+            if rendered.get_width() > max_title_w:
+                base_size = max(15, int(self.unit * 0.050))
+                fitted = None
+                for size in range(base_size - 1, 10, -1):
+                    candidate = self._font(size, bold=True)
+                    if candidate is None:
+                        continue
+                    candidate_rendered = candidate.render(name, True, ACCENT)
+                    if candidate_rendered.get_width() <= max_title_w:
+                        title_font = candidate
+                        fitted = candidate_rendered
+                        break
+                if fitted is not None:
+                    rendered = fitted
+                else:
+                    shown = name
+                    while (
+                        len(shown) > 1
+                        and title_font is not None
+                        and title_font.size(shown + "…")[0] > max_title_w
+                    ):
+                        shown = shown[:-1]
+                    if title_font is not None:
+                        rendered = title_font.render(
+                            shown.rstrip() + "…", True, ACCENT
+                        )
             name_width = rendered.get_width()
             surface.blit(rendered, (self.margin_x, self.header_top))
         self._draw_header_button(surface, self.new_rect, "NEW", accent=True)
@@ -1443,6 +1692,17 @@ class DeepSeekChat:
                     "role": role,
                 }
             )
+            if msg.get("role") == "assistant" and self._message_has_image_block(msg):
+                side = self._image_side()
+                blocks.append(
+                    {
+                        "msg": msg,
+                        "w": side,
+                        "h": side,
+                        "lines": [],
+                        "role": "image",
+                    }
+                )
         if self.busy and self._stream_msg is None:
             dots = "." * ((int(self.time * 2.2) % 3) + 1)
             typing = {"role": "typing", "content": dots}
@@ -1459,6 +1719,87 @@ class DeepSeekChat:
             )
         return blocks
 
+    def _draw_chat_image(self, surface, rect: pygame.Rect, msg: dict) -> None:
+        radius = max(6, int(10 * self.scale))
+        error = msg.get("image_error") or ""
+        pending = bool(msg.get("image_pending")) or (
+            not msg.get("image_file") and not error
+        )
+        if error:
+            bg, border, fg = ERROR_BG, ERROR_BORDER, ERROR_TEXT
+        else:
+            bg, border, fg = ASSIST_BG, ASSIST_BORDER, ACCENT
+        pygame.draw.rect(surface, bg, rect, border_radius=radius)
+        if msg.get("image_file") and not error:
+            path = appconfig.ADVENTURE_IMAGES_DIR / str(msg["image_file"])
+            inner = rect.inflate(-max(3, int(4 * self.scale)), -max(3, int(4 * self.scale)))
+            cache_key = (str(path), inner.width, inner.height)
+            cached = self._image_cache.get(cache_key)
+            if cached is None:
+                try:
+                    loaded = pygame.image.load(str(path))
+                    try:
+                        loaded = loaded.convert()
+                    except Exception:
+                        pass
+                    cached = pygame.transform.smoothscale(
+                        loaded, (max(1, inner.width), max(1, inner.height))
+                    )
+                except Exception:
+                    cached = False
+                self._image_cache[cache_key] = cached
+            if cached:
+                surface.blit(cached, (inner.x, inner.y))
+                pygame.draw.rect(
+                    surface,
+                    border,
+                    rect,
+                    max(1, int(1 * self.scale)),
+                    border_radius=radius,
+                )
+                return
+            error = "Illustration image file is missing."
+            bg, border, fg = ERROR_BG, ERROR_BORDER, ERROR_TEXT
+            pygame.draw.rect(surface, bg, rect, border_radius=radius)
+        pygame.draw.rect(
+            surface,
+            border,
+            rect,
+            max(1, int(1 * self.scale)),
+            border_radius=radius,
+        )
+        pad = max(10, int(14 * self.scale))
+        title = "Generating illustration..." if pending and not error else "Illustration failed"
+        if pending and not error:
+            dots = "." * ((int(self.time * 2.2) % 3) + 1)
+            title = f"Generating illustration{dots}"
+        y = rect.y + pad
+        if self.msg_font is not None:
+            rendered = self.msg_font.render(title, True, fg if error else ACCENT)
+            surface.blit(
+                rendered,
+                rendered.get_rect(midtop=(rect.centerx, y)),
+            )
+            y += rendered.get_height() + max(4, int(6 * self.scale))
+        body = (
+            error
+            if error
+            else f"Meta {meta_model_name(self.meta_model)} · ~$0.01/image"
+        )
+        if self.hint_font is not None and body:
+            lines = self._wrap(
+                body, self.hint_font, max(40, rect.width - pad * 2)
+            )
+            max_lines = max(1, (rect.bottom - pad - y) // max(1, self.hint_font.get_linesize()))
+            lines = lines[:max_lines]
+            for line in lines:
+                rendered = self.hint_font.render(line, True, fg if error else DIM)
+                surface.blit(
+                    rendered,
+                    rendered.get_rect(midtop=(rect.centerx, y)),
+                )
+                y += self.hint_font.get_linesize()
+
     def _draw_chat(self, surface) -> None:
         view_h = self._view_height()
         blocks = self._build_blocks()
@@ -1466,6 +1807,7 @@ class DeepSeekChat:
             return
 
         total_h = self._content_height(blocks)
+        self._image_hotspots = []
         normal_max = max(0, total_h - view_h)
         offset = self._resolve_scroll_offset(blocks)
         y = self.chat_top - offset
@@ -1479,64 +1821,72 @@ class DeepSeekChat:
             lines = block["lines"]
             role = block["role"]
             if y + bubble_h >= self.chat_top and y <= self.chat_bottom:
-                if role == "user":
-                    bg, border, fg = USER_BG, USER_BORDER, TEXT
-                    x = self.width - self.margin_x - bubble_w
-                elif role == "error":
-                    bg, border, fg = ERROR_BG, ERROR_BORDER, ERROR_TEXT
-                    x = self.margin_x
-                elif role == "typing":
-                    bg, border, fg = ASSIST_BG, ASSIST_BORDER, DIM
-                    x = self.margin_x
+                if role == "image":
+                    rect = pygame.Rect(
+                        self.margin_x, int(y), int(bubble_w), int(bubble_h)
+                    )
+                    self._draw_chat_image(surface, rect, block["msg"])
+                    if block["msg"].get("image_file") and not block["msg"].get("image_error"):
+                        self._image_hotspots.append((rect.copy(), str(block["msg"]["image_file"])))
                 else:
-                    bg, border, fg = ASSIST_BG, ASSIST_BORDER, TEXT
-                    x = self.margin_x
+                    if role == "user":
+                        bg, border, fg = USER_BG, USER_BORDER, TEXT
+                        x = self.width - self.margin_x - bubble_w
+                    elif role == "error":
+                        bg, border, fg = ERROR_BG, ERROR_BORDER, ERROR_TEXT
+                        x = self.margin_x
+                    elif role == "typing":
+                        bg, border, fg = ASSIST_BG, ASSIST_BORDER, DIM
+                        x = self.margin_x
+                    else:
+                        bg, border, fg = ASSIST_BG, ASSIST_BORDER, TEXT
+                        x = self.margin_x
 
-                rect = pygame.Rect(int(x), int(y), int(bubble_w), int(bubble_h))
-                pygame.draw.rect(surface, bg, rect, border_radius=self.bubble_radius)
-                pygame.draw.rect(
-                    surface,
-                    border,
-                    rect,
-                    max(1, int(1 * self.scale)),
-                    border_radius=self.bubble_radius,
-                )
-                if self.msg_font is not None:
-                    text_y = rect.y + self.pad_y
-                    for line in lines:
-                        if line:
-                            rendered = self.msg_font.render(line, True, fg)
-                            surface.blit(
-                                rendered, (rect.x + self.pad_x, text_y)
+                    rect = pygame.Rect(int(x), int(y), int(bubble_w), int(bubble_h))
+                    pygame.draw.rect(surface, bg, rect, border_radius=self.bubble_radius)
+                    pygame.draw.rect(
+                        surface,
+                        border,
+                        rect,
+                        max(1, int(1 * self.scale)),
+                        border_radius=self.bubble_radius,
+                    )
+                    if self.msg_font is not None:
+                        text_y = rect.y + self.pad_y
+                        for line in lines:
+                            if line:
+                                rendered = self.msg_font.render(line, True, fg)
+                                surface.blit(
+                                    rendered, (rect.x + self.pad_x, text_y)
+                                )
+                            text_y += self.line_h
+                        if (
+                            role == "streaming"
+                            and lines
+                            and int(self.time * 2) % 2 == 0
+                        ):
+                            last_line = lines[-1]
+                            cursor_x = (
+                                rect.x
+                                + self.pad_x
+                                + self.msg_font.size(last_line)[0]
+                                + 2
                             )
-                        text_y += self.line_h
-                    if (
-                        role == "streaming"
-                        and lines
-                        and int(self.time * 2) % 2 == 0
-                    ):
-                        last_line = lines[-1]
-                        cursor_x = (
-                            rect.x
-                            + self.pad_x
-                            + self.msg_font.size(last_line)[0]
-                            + 2
-                        )
-                        cursor_y = (
-                            rect.y
-                            + self.pad_y
-                            + (len(lines) - 1) * self.line_h
-                        )
-                        pygame.draw.rect(
-                            surface,
-                            ACCENT,
-                            pygame.Rect(
-                                cursor_x,
-                                cursor_y + 2,
-                                max(2, int(2 * self.scale)),
-                                max(4, self.msg_font.get_height() - 4),
-                            ),
-                        )
+                            cursor_y = (
+                                rect.y
+                                + self.pad_y
+                                + (len(lines) - 1) * self.line_h
+                            )
+                            pygame.draw.rect(
+                                surface,
+                                ACCENT,
+                                pygame.Rect(
+                                    cursor_x,
+                                    cursor_y + 2,
+                                    max(2, int(2 * self.scale)),
+                                    max(4, self.msg_font.get_height() - 4),
+                                ),
+                            )
             y += bubble_h + self.bubble_gap
 
         if normal_max > 0:
@@ -1730,6 +2080,66 @@ class DeepSeekChat:
                 )
             self._session_rows.append((row_rect, session["id"]))
 
+    def _draw_image_viewer(self, surface) -> None:
+        if not self._viewer_image:
+            return
+        dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        dim.fill((0, 0, 0, 235))
+        surface.blit(dim, (0, 0))
+        path = appconfig.ADVENTURE_IMAGES_DIR / str(self._viewer_image)
+        footer_h = max(20, int(self.unit * 0.052))
+        margin = max(10, int(self.width * 0.04))
+        max_w = max(40, self.width - margin * 2)
+        max_h = max(40, self.height - margin * 2 - footer_h)
+        cache_key = (str(path), -max_w, -max_h)
+        cached = self._image_cache.get(cache_key)
+        if cached is None:
+            try:
+                loaded = pygame.image.load(str(path))
+                try:
+                    loaded = loaded.convert()
+                except Exception:
+                    pass
+                src_w, src_h = loaded.get_size()
+                scale = min(max_w / max(1, src_w), max_h / max(1, src_h))
+                target = (
+                    max(1, int(src_w * scale)),
+                    max(1, int(src_h * scale)),
+                )
+                cached = pygame.transform.smoothscale(loaded, target)
+            except Exception:
+                cached = False
+            self._image_cache[cache_key] = cached
+        if cached:
+            rect = cached.get_rect(center=(self.width // 2, margin + max_h // 2))
+            pygame.draw.rect(
+                surface,
+                LINE,
+                rect.inflate(max(4, int(6 * self.scale)), max(4, int(6 * self.scale))),
+                max(1, int(2 * self.scale)),
+                border_radius=max(5, int(8 * self.scale)),
+            )
+            surface.blit(cached, rect)
+        elif self.msg_font is not None:
+            rendered = self.msg_font.render(
+                "Illustration image file is missing.", True, ERROR_TEXT
+            )
+            surface.blit(
+                rendered, rendered.get_rect(center=(self.width // 2, self.height // 2))
+            )
+        if self.hint_font is not None:
+            caption = (
+                f"META · {meta_model_name(self.meta_model).upper()}   "
+                "Click / Esc: close"
+            )
+            rendered = self.hint_font.render(caption, True, TEXT)
+            surface.blit(
+                rendered,
+                rendered.get_rect(
+                    midbottom=(self.width // 2, self.height - margin // 2)
+                ),
+            )
+
     def draw(self, surface: pygame.Surface) -> None:
         surface.blit(self.bg, (0, 0))
         if self.state == "unconfigured":
@@ -1742,3 +2152,5 @@ class DeepSeekChat:
             self._draw_sessions_overlay(surface)
         if self._idle_settings.open:
             self._idle_settings.draw(surface)
+        if self._viewer_image is not None:
+            self._draw_image_viewer(surface)

@@ -313,8 +313,10 @@ Presets are ported from DaliCam's text-based Game Bot presets (no images yet):
 - **Relaxing Mystery** — calm mysterious-world exploration with no fail state
 - **Detective Case** — fair-play mystery with clues and suspects
 - **Word Duel** — word-chain game with scoring
+- **Illustrated Adventure** — choose-your-own adventure with one Meta-generated
+  illustration per gameplay turn (ported from DaliCam)
 - **Open Adventure** — choose-your-own adventure starting with a short setup
-  questionnaire (text-only version of DaliCam's Illustrated Adventure)
+  questionnaire (text-only version)
 
 Controls:
 
@@ -332,9 +334,9 @@ Controls:
 - Adventure sessions are stored separately from chat sessions in
   `deepseek_adventure_sessions.json` for DeepSeek or
   `groq_adventure_sessions.json` for Groq (kept separate by provider).
-- The interactive settings menu is organized into **Screensaver**, **Chat
-  provider**, **DeepSeek**, **Groq**, **Tetris**, **Status**, and **Quit** at the
-  top level.
+- The interactive settings menu is organized into **Screensaver**, **Preview
+  screensaver now**, **Chat provider**, **DeepSeek**, **Groq**, **Meta**,
+  **Tetris**, **Status**, and **Quit** at the top level.
 
 
 ## AI Providers (DeepSeek / Groq)
@@ -376,6 +378,43 @@ The coding Workspace always remains on DeepSeek.
   Chat reasoning maps to Groq's `reasoning_effort` (`Off`/`Low` → low for
   GPT-OSS and none for Qwen; `High`/`Max` → high) and Groq reasoning text is
   hidden from chat bubbles.
+
+
+## Meta Images & Illustrated Adventure
+
+The **Illustrated Adventure** preset uses **Meta** image generation (the same
+Meta image API/models used by DaliCam) to create one illustration per gameplay
+turn while DeepSeek or Groq writes the story.
+
+- **Meta settings** — `system-screensaver settings` → **Meta**:
+  - **Meta API key** — pasted with `Ctrl+V` or typed; stored in `config.json`
+  - **Meta image model** — choose with Enter or `←`/`→`:
+    - **Muse Image 2** (`muse-image-2.0`, default)
+    - **Muse Image 1** (`muse-image-1.0`)
+  - The Meta category also shows the one-image-per-turn notice and approximate
+    cost (`~$0.01/image approximate`).
+- **How Illustrated Adventure runs**:
+  - Selecting the preset opens the usual setup questionnaire; the first reply
+    starts the story and produces the opening illustration.
+  - The story model ends each gameplay reply with a hidden
+    `<scene_image>...</scene_image>` prompt. The tag and its contents are
+    stripped from the visible chat and saved with the message so later turns
+    can keep characters and places visually consistent.
+  - Before the first image turn in each session, a confirmation panel shows the
+    story provider/model, image provider/model, **1 paid image per turn**, and
+    approximate cost. Enter continues; Esc cancels without clearing your input.
+  - One Meta image is requested per gameplay reply (no automatic retries).
+    While it is generating, the chat shows a placeholder card; failures show an
+    inline error card and keep the story text.
+  - Images are saved in
+    `~/.local/state/system-screensaver/adventure_images/` and referenced from
+    the provider-specific adventure session files. They are displayed inline
+    under the assistant reply; click an illustration to open it full-screen,
+    then click or press Esc to close.
+  - Meta API key must be configured before starting Illustrated Adventure. The
+    story provider (DeepSeek/Groq) can be chosen independently.
+  - Workspace remains DeepSeek-only, and Meta images are not used outside this
+    adventure preset.
 
 
 ## Color Themes

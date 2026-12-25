@@ -39,6 +39,12 @@ from groq_chat import (  # noqa: E402
     GROQ_MODEL_IDS,
     groq_model_name,
 )
+from meta_images import (  # noqa: E402
+    DEFAULT_META_MODEL,
+    META_IMAGE_COST_NOTE,
+    META_MODEL_IDS,
+    meta_model_name,
+)
 from deepseek_chat import (  # noqa: E402
     DEEPSEEK_THINKING_LABELS,
     DEEPSEEK_THINKING_MODES,
@@ -232,6 +238,8 @@ def print_status() -> None:
     print(f"  DeepSeek key:   {'Set' if cfg.get('deepseek_api_key') else 'Not set'}")
     print(f"  Groq key:       {'Set' if cfg.get('groq_api_key') else 'Not set'}")
     print(f"  Groq model:     {groq_model_name(cfg.get('groq_model', DEFAULT_GROQ_MODEL))}")
+    print(f"  Meta key:       {'Set' if cfg.get('meta_api_key') else 'Not set'}")
+    print(f"  Meta image:     {meta_model_name(cfg.get('meta_model', DEFAULT_META_MODEL))}")
     print(f"  Chat persona:   {persona_name(cfg.get('deepseek_persona', 'neutral'))}")
     print(f"  Chat reasoning: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}")
     print(f"  Workspace model: {model_name(cfg.get('deepseek_workspace_model'))}")
@@ -874,6 +882,8 @@ def interactive_settings() -> int:
                 f" DeepSeek key:   {'Set' if cfg.get('deepseek_api_key') else 'Not set'}",
                 f" Groq key:       {'Set' if cfg.get('groq_api_key') else 'Not set'}",
                 f" Groq model:     {groq_model_name(cfg.get('groq_model', DEFAULT_GROQ_MODEL))}",
+                f" Meta key:       {'Set' if cfg.get('meta_api_key') else 'Not set'}",
+                f" Meta image:     {meta_model_name(cfg.get('meta_model', DEFAULT_META_MODEL))}",
                 f" DeepSeek dot:   {'On' if cfg.get('deepseek_dot') else 'Off'} ({cfg.get('deepseek_dot_size', 4)} px)",
                 f" DeepSeek clock: {CLOCK_LABELS.get(cfg.get('deepseek_clock', 'off'), 'Off')}",
                 f" DeepSeek hols:  {len(cfg.get('deepseek_holidays', []))} dates",
@@ -1316,6 +1326,56 @@ def interactive_settings() -> int:
                 )
             return None
 
+        # --- Meta image category ---
+        def meta_items(cfg):
+            return [
+                (f"Meta API key: {'Set' if cfg.get('meta_api_key') else 'Not set'}", "meta_api_key"),
+                (f"Meta image model: {meta_model_name(cfg.get('meta_model', DEFAULT_META_MODEL))}", "meta_model"),
+                (f"Illustrated Adventure: 1 image/turn ({META_IMAGE_COST_NOTE})", "meta_info"),
+                ("Back", "__back__"),
+            ]
+
+        def meta_cycle(ch, action, cfg):
+            if action == "meta_model":
+                ids = list(META_MODEL_IDS)
+                current = cfg.get("meta_model", DEFAULT_META_MODEL)
+                index = ids.index(current) if current in ids else 0
+                index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(ids)
+                cfg["meta_model"] = ids[index]
+                appconfig.save_config(cfg)
+                return f"Meta image model: {meta_model_name(ids[index])}"
+            return None
+
+        def meta_enter(action, cfg):
+            if action == "__back__":
+                return "__back__"
+            if action == "meta_api_key":
+                value = prompt_text(
+                    stdscr,
+                    f"Meta API key ({'currently set' if cfg.get('meta_api_key') else 'not set'}):",
+                    mask=True,
+                )
+                if value is not None and value.strip():
+                    cfg["meta_api_key"] = value.strip()
+                    appconfig.save_config(cfg)
+                    return "Meta API key saved"
+                if value is not None:
+                    return "Meta API key unchanged"
+                return None
+            if action == "meta_model":
+                ids = list(META_MODEL_IDS)
+                current = cfg.get("meta_model", DEFAULT_META_MODEL)
+                index = ids.index(current) if current in ids else 0
+                index = (index + 1) % len(ids)
+                cfg["meta_model"] = ids[index]
+                appconfig.save_config(cfg)
+                return f"Meta image model: {meta_model_name(ids[index])}"
+            if action == "meta_info":
+                return (
+                    f"Meta images: {META_IMAGE_COST_NOTE}, one generated image per gameplay turn"
+                )
+            return None
+
         # --- Tetris category ---
         def tetris_items(cfg):
             return [
@@ -1341,6 +1401,7 @@ def interactive_settings() -> int:
                 (f"Chat provider: {appconfig.chat_provider_label(cfg.get('chat_provider'))}", "chat_provider"),
                 ("DeepSeek", "cat_deepseek"),
                 ("Groq", "cat_groq"),
+                ("Meta", "cat_meta"),
                 ("Tetris", "cat_tetris"),
                 ("Status", "status"),
                 ("Quit", "quit"),
@@ -1391,6 +1452,14 @@ def interactive_settings() -> int:
                     groq_items,
                     groq_cycle,
                     groq_enter,
+                )
+                return "__quit__" if result == "__quit__" else None
+            if action == "cat_meta":
+                result = menu_loop(
+                    " Meta Images ",
+                    meta_items,
+                    meta_cycle,
+                    meta_enter,
                 )
                 return "__quit__" if result == "__quit__" else None
             if action == "cat_tetris":

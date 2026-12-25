@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Text-based choose-your-own-adventure presets for the DeepSeek Adventure mode.
+"""Choose-your-own-adventure presets for the DeepSeek/Groq Adventure mode.
 
-Ported from DaliCam's Word Games & Stories presets (image generation removed).
-Every preset starts with a short setup survey so the player can steer the genre,
-setting, and difficulty before the story begins.
+Ported from DaliCam's Word Games & Stories presets. Every preset starts with a
+short setup survey so the player can steer the genre, setting, and difficulty
+before the story begins. Illustrated Adventure also requests one Meta-generated
+illustration per gameplay turn.
 """
 
 from __future__ import annotations
@@ -134,6 +135,32 @@ ADVENTURE_PRESETS = [
         ),
     },
     {
+        "id": "illustrated-adventure",
+        "name": "Illustrated Adventure",
+        "tagline": "A choose-your-own AI adventure with one generated illustration per gameplay turn.",
+        "system_prompt": (
+            "You are the Game Master for an illustrated choose-your-own-adventure with generated pictures. "
+            "The conversation starts with your short setup questionnaire asking what kind of adventure the user wants and how hard it should be. "
+            "Once the user answers, begin the adventure immediately with a vivid opening scene in second person, present tense; do not ask more setup questions unless the request is truly unclear. "
+            "Keep the story engaging and concise: use at most about 130 words, end with 2-4 clear options, and let the player choose freely. "
+            "At the very end of every gameplay reply, append exactly one hidden block in this format: "
+            "<scene_image>one concise visual prompt for the current scene, encounter, item, or visual choice</scene_image>. "
+            "The image prompt must describe one single illustration that matches the mood and genre of the adventure, keeps characters and places visually consistent across turns, and contains no text, captions, logos, UI, or watermarks. "
+            "Never include more than one scene_image block, and do not mention the tag in your visible reply. "
+            "This block is required on every gameplay reply; do not omit it, even when the reply is short. "
+            "If the player asks for a new game or restart, acknowledge it and begin a fresh illustrated scene."
+        ),
+        "starter_prompt": "",
+        "image_per_turn": True,
+        "setup_message": (
+            "Illustrated Adventure — pick your adventure:\n"
+            "1. Genre? (detective, horror, space, fantasy, survival, or anything)\n"
+            "2. Difficulty? (relaxed / normal / brutal)\n"
+            "3. Optional: setting, character, or item?"
+            + _SETUP_TAIL
+        ),
+    },
+    {
         "id": "open-adventure",
         "name": "Open Adventure",
         "tagline": "A text-only choose-your-own AI adventure with a short setup questionnaire.",
@@ -159,6 +186,57 @@ ADVENTURE_PRESETS = [
         ),
     },
 ]
+
+def split_illustrated_reply(reply: str, streaming: bool = False) -> tuple[str, str]:
+    """Split an illustrated-adventure reply into (visible text, image prompt).
+
+    Mirrors DaliCam's ``split_illustrated_reply``: removes <scene_image> blocks
+    from the visible transcript, extracts the first prompt, and falls back to a
+    truncated visible-text prompt when the model omitted the block. In streaming
+    mode an unfinished scene_image block is hidden from the visible text.
+    """
+    text = reply or ""
+    lowered = text.lower()
+    open_tag = "<scene_image>"
+    close_tag = "</scene_image>"
+    visible_parts: list[str] = []
+    image_prompt = ""
+    cursor = 0
+    while cursor < len(text):
+        open_index = lowered.find(open_tag, cursor)
+        if open_index < 0:
+            visible_parts.append(text[cursor:])
+            break
+        visible_parts.append(text[cursor:open_index])
+        close_index = lowered.find(close_tag, open_index + len(open_tag))
+        if close_index < 0:
+            inner = text[open_index + len(open_tag):].strip()
+            if not image_prompt and inner:
+                image_prompt = inner
+            break
+        inner = text[open_index + len(open_tag):close_index].strip()
+        if not image_prompt and inner:
+            image_prompt = inner
+        cursor = close_index + len(close_tag)
+
+    visible_text = "".join(visible_parts).strip()
+    if streaming:
+        low_visible = visible_text.lower()
+        for prefix_len in range(len(open_tag) - 1, 0, -1):
+            if low_visible.endswith(open_tag[:prefix_len]):
+                visible_text = visible_text[:-prefix_len].rstrip()
+                break
+        return visible_text, image_prompt.strip()
+
+    image_prompt = image_prompt.strip()
+    if not image_prompt:
+        image_prompt = visible_text[:500].strip()
+    if not image_prompt:
+        image_prompt = "An illustrated choose-your-own-adventure scene"
+    if not visible_text:
+        visible_text = "The scene shifts before you."
+    return visible_text, image_prompt
+
 
 ADVENTURE_PRESET_IDS = tuple(p["id"] for p in ADVENTURE_PRESETS)
 DEFAULT_ADVENTURE_PRESET = "brutal-survival"

@@ -20,6 +20,7 @@ from deepseek_models import (
 )
 from deepseek_chat import DEFAULT_PERSONA, DEEPSEEK_THINKING_MODES, PERSONA_IDS
 from groq_chat import DEFAULT_GROQ_MODEL, normalize_groq_model
+from meta_images import DEFAULT_META_MODEL, normalize_meta_model
 from adventure_presets import (
     ADVENTURE_PRESET_IDS,
     DEFAULT_ADVENTURE_PRESET,
@@ -47,6 +48,7 @@ DEEPSEEK_CHAT_STATS_PATH = STATE_DIR / "deepseek_chat_stats.json"
 DEEPSEEK_ADVENTURE_SESSIONS_PATH = STATE_DIR / "deepseek_adventure_sessions.json"
 GROQ_CHAT_SESSIONS_PATH = STATE_DIR / "groq_chat_sessions.json"
 GROQ_ADVENTURE_SESSIONS_PATH = STATE_DIR / "groq_adventure_sessions.json"
+ADVENTURE_IMAGES_DIR = STATE_DIR / "adventure_images"
 DEEPSEEK_WORKSPACE_STATE_PATH = STATE_DIR / "deepseek_workspace.json"
 
 AUTOSTART_PATH = (
@@ -102,6 +104,8 @@ DEFAULT_CONFIG = {
     "chat_provider": "deepseek",
     "groq_api_key": "",
     "groq_model": DEFAULT_GROQ_MODEL,
+    "meta_api_key": "",
+    "meta_model": DEFAULT_META_MODEL,
     "deepseek_persona": DEFAULT_PERSONA,
     "deepseek_thinking": "off",
     "deepseek_workspace_model": DEFAULT_WORKSPACE_MODEL,
@@ -158,6 +162,9 @@ def load_config() -> dict:
     groq_key = cfg.get("groq_api_key", "")
     cfg["groq_api_key"] = groq_key.strip() if isinstance(groq_key, str) else ""
     cfg["groq_model"] = normalize_groq_model(cfg.get("groq_model", DEFAULT_GROQ_MODEL))
+    meta_key = cfg.get("meta_api_key", "")
+    cfg["meta_api_key"] = meta_key.strip() if isinstance(meta_key, str) else ""
+    cfg["meta_model"] = normalize_meta_model(cfg.get("meta_model", DEFAULT_META_MODEL))
     persona = cfg.get("deepseek_persona", DEFAULT_PERSONA)
     if persona not in PERSONA_IDS:
         persona = DEFAULT_PERSONA

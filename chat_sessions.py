@@ -71,6 +71,10 @@ def load_store(path=None) -> dict:
                         entry_msg = {"role": msg["role"], "content": msg["content"]}
                         if msg.get("hidden"):
                             entry_msg["hidden"] = True
+                        for key in ("image_prompt", "image_file", "image_error"):
+                            value = msg.get(key)
+                            if isinstance(value, str) and value:
+                                entry_msg[key] = value
                         messages.append(entry_msg)
             usage = _sanitize_usage(item.get("usage"))
             try:

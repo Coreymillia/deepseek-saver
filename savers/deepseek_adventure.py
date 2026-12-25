@@ -6,6 +6,8 @@ from __future__ import annotations
 import pygame
 
 import config as appconfig
+import ui_theme
+from meta_images import meta_model_name
 from adventure_presets import (
     ADVENTURE_PRESETS,
     DEFAULT_ADVENTURE_PRESET,
@@ -37,6 +39,10 @@ class DeepSeekAdventure(DeepSeekChat):
         self._preset_rows: list[tuple[pygame.Rect, int]] = []
         self._preset_visible = 5
         self._preset_panel = pygame.Rect(0, 0, 0, 0)
+        self._illustrated_confirm_open = False
+        self._illustrated_confirm_panel = pygame.Rect(0, 0, 0, 0)
+        self._illustrated_confirm_cancel = pygame.Rect(0, 0, 0, 0)
+        self._illustrated_confirm_continue = pygame.Rect(0, 0, 0, 0)
         super().__init__(width, height)
         self._layout_preset_button()
 
@@ -49,6 +55,7 @@ class DeepSeekAdventure(DeepSeekChat):
             "prompt": preset["system_prompt"],
             "setup_message": preset.get("setup_message", ""),
             "starter_prompt": preset.get("starter_prompt", ""),
+            "image_per_turn": bool(preset.get("image_per_turn", False)),
         }
 
     def _load_identity(self, cfg: dict) -> dict:
@@ -73,6 +80,64 @@ class DeepSeekAdventure(DeepSeekChat):
                 "\nType your answers in one message and the adventure begins."
             )
         self._add_message("assistant", setup_message)
+
+    # --- Illustrated Adventure paid-image confirmation ---
+    def _before_submit(self) -> bool:
+        if not self._is_illustrated_mode():
+            return True
+        if not self.meta_api_key:
+            self._add_message(
+                "error",
+                "Meta API key is not configured. Run 'system-screensaver settings' "
+                "→ Meta to add it before starting Illustrated Adventure.",
+            )
+            return False
+        if not self._illustrated_confirmed:
+            self._open_illustrated_confirm()
+            return False
+        return True
+
+    def _open_illustrated_confirm(self) -> None:
+        self.overlay_open = False
+        self._preset_overlay_open = False
+        self._illustrated_confirm_open = True
+
+    def _close_illustrated_confirm(self) -> None:
+        self._illustrated_confirm_open = False
+
+    def _confirm_illustrated(self) -> None:
+        self._illustrated_confirm_open = False
+        self._illustrated_confirmed = True
+        self._submit()
+
+    def _new_session(self) -> None:
+        self._illustrated_confirm_open = False
+        super()._new_session()
+
+    def _handle_illustrated_confirm_event(self, event) -> bool:
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE or event.key == pygame.K_n:
+                self._close_illustrated_confirm()
+                return False
+            if event.key in (
+                pygame.K_RETURN,
+                pygame.K_KP_ENTER,
+                pygame.K_y,
+            ):
+                self._confirm_illustrated()
+                return False
+            return False
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            if self._illustrated_confirm_cancel.collidepoint(event.pos):
+                self._close_illustrated_confirm()
+                return False
+            if self._illustrated_confirm_continue.collidepoint(event.pos):
+                self._confirm_illustrated()
+                return False
+            if not self._illustrated_confirm_panel.collidepoint(event.pos):
+                self._close_illustrated_confirm()
+            return False
+        return False
 
     # --- header PRESETS button ---
     def _layout_preset_button(self) -> None:
@@ -188,6 +253,8 @@ class DeepSeekAdventure(DeepSeekChat):
         return False
 
     def handle_event(self, event) -> bool:
+        if self._illustrated_confirm_open:
+            return self._handle_illustrated_confirm_event(event)
         if self._preset_overlay_open:
             return self._handle_preset_overlay_event(event)
         if (
@@ -304,7 +371,118 @@ class DeepSeekAdventure(DeepSeekChat):
                 )
             self._preset_rows.append((row_rect, index))
 
+    def _draw_illustrated_confirm(self, surface) -> None:
+        theme = ui_theme.get_theme(getattr(self, "theme_id", "default"))
+        dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        dim.fill(theme["overlay_dim"])
+        surface.blit(dim, (0, 0))
+
+        panel_w = min(self.width - self.margin_x * 2, max(420, int(self.width * 0.78)))
+        panel_h = min(self.height - 60, max(210, int(self.unit * 0.56)))
+        panel = pygame.Rect(0, 0, panel_w, panel_h)
+        panel.center = (self.width // 2, self.height // 2)
+        self._illustrated_confirm_panel = panel
+        radius = max(8, int(14 * self.scale))
+        pygame.draw.rect(surface, theme["panel_bg"], panel, border_radius=radius)
+        pygame.draw.rect(
+            surface,
+            theme["line"],
+            panel,
+            max(1, int(2 * self.scale)),
+            border_radius=radius,
+        )
+
+        pad = max(14, int(18 * self.scale))
+        y = panel.y + pad
+        title = "ILLUSTRATED ADVENTURE"
+        if self.header_font is not None:
+            rendered = self.header_font.render(title, True, theme["accent"])
+            surface.blit(rendered, rendered.get_rect(midtop=(panel.centerx, y)))
+            y += rendered.get_height() + max(8, int(10 * self.scale))
+
+        meta_name = meta_model_name(self.meta_model)
+        lines = [
+            f"1 paid image per turn via Meta {meta_name}.",
+            "Approx. ~$0.01/image. Provider charges may apply.",
+            f"Story: {self._provider_indicator_text(False)}  |  "
+            f"Images: META · {meta_name.upper()}",
+        ]
+        body_font = self.msg_font
+        if body_font is not None:
+            max_w = panel.width - pad * 2
+            for text in lines:
+                for line in self._wrap(text, body_font, max_w):
+                    rendered = body_font.render(line, True, theme["text"])
+                    surface.blit(
+                        rendered, rendered.get_rect(midtop=(panel.centerx, y))
+                    )
+                    y += self.line_h
+                y += max(2, int(4 * self.scale))
+
+        button_h = max(28, int(self.unit * 0.062))
+        button_pad = max(10, int(14 * self.scale))
+        button_font = self.button_font
+        cancel_label = "CANCEL"
+        continue_label = "CONTINUE"
+        cancel_w = max(
+            78,
+            (button_font.size(cancel_label)[0] if button_font else 60)
+            + button_pad * 2,
+        )
+        continue_w = max(
+            88,
+            (button_font.size(continue_label)[0] if button_font else 72)
+            + button_pad * 2,
+        )
+        button_gap = max(10, int(12 * self.scale))
+        button_y = panel.bottom - pad - button_h
+        continue_rect = pygame.Rect(
+            panel.right - pad - continue_w,
+            button_y,
+            continue_w,
+            button_h,
+        )
+        cancel_rect = pygame.Rect(
+            continue_rect.x - button_gap - cancel_w,
+            button_y,
+            cancel_w,
+            button_h,
+        )
+        self._illustrated_confirm_cancel = cancel_rect
+        self._illustrated_confirm_continue = continue_rect
+        btn_radius = max(5, int(8 * self.scale))
+        for rect, label, accent in (
+            (cancel_rect, cancel_label, False),
+            (continue_rect, continue_label, True),
+        ):
+            bg = theme["button_accent_bg"] if accent else theme["button_bg"]
+            border = theme["accent"] if accent else theme["line"]
+            fg = theme["accent"] if accent else theme["text"]
+            pygame.draw.rect(surface, bg, rect, border_radius=btn_radius)
+            pygame.draw.rect(
+                surface,
+                border,
+                rect,
+                max(1, int(1 * self.scale)),
+                border_radius=btn_radius,
+            )
+            if button_font is not None:
+                rendered = button_font.render(label, True, fg)
+                surface.blit(rendered, rendered.get_rect(center=rect.center))
+        if self.hint_font is not None:
+            hint = "Enter: continue   Esc: cancel"
+            rendered = self.hint_font.render(hint, True, theme["dim"])
+            surface.blit(
+                rendered,
+                (
+                    panel.x + pad,
+                    button_y + (button_h - rendered.get_height()) // 2,
+                ),
+            )
+
     def draw(self, surface: pygame.Surface) -> None:
         super().draw(surface)
         if self._preset_overlay_open:
             self._draw_preset_overlay(surface)
+        if self._illustrated_confirm_open:
+            self._draw_illustrated_confirm(surface)
