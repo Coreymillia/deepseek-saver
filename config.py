@@ -19,6 +19,12 @@ from deepseek_models import (
     normalize_model_id,
 )
 from deepseek_chat import DEFAULT_PERSONA, DEEPSEEK_THINKING_MODES, PERSONA_IDS
+from adventure_presets import (
+    ADVENTURE_PRESET_IDS,
+    DEFAULT_ADVENTURE_PRESET,
+    normalize_adventure_preset,
+)
+from ui_theme import THEME_IDS, normalize_theme
 
 WORKSPACE_CONFIRM_MODES = ("once", "every")
 WORKSPACE_CONFIRM_LABELS = {
@@ -34,6 +40,7 @@ LOG_PATH = STATE_DIR / "daemon.log"
 TYPING_STATS_PATH = STATE_DIR / "typing_stats.json"
 DEEPSEEK_CHAT_SESSIONS_PATH = STATE_DIR / "deepseek_chat_sessions.json"
 DEEPSEEK_CHAT_STATS_PATH = STATE_DIR / "deepseek_chat_stats.json"
+DEEPSEEK_ADVENTURE_SESSIONS_PATH = STATE_DIR / "deepseek_adventure_sessions.json"
 DEEPSEEK_WORKSPACE_STATE_PATH = STATE_DIR / "deepseek_workspace.json"
 
 AUTOSTART_PATH = (
@@ -91,6 +98,8 @@ DEFAULT_CONFIG = {
     "deepseek_workspace_model": DEFAULT_WORKSPACE_MODEL,
     "deepseek_workspace_thinking": "off",
     "deepseek_workspace_confirm": "once",
+    "deepseek_adventure_preset": DEFAULT_ADVENTURE_PRESET,
+    "deepseek_theme": "default",
     **TETRIS_KEY_DEFAULTS,
 }
 
@@ -161,6 +170,13 @@ def load_config() -> dict:
     if workspace_confirm not in WORKSPACE_CONFIRM_MODES:
         workspace_confirm = "once"
     cfg["deepseek_workspace_confirm"] = workspace_confirm
+    adventure_preset = cfg.get(
+        "deepseek_adventure_preset", DEFAULT_ADVENTURE_PRESET
+    )
+    if adventure_preset not in ADVENTURE_PRESET_IDS:
+        adventure_preset = normalize_adventure_preset(adventure_preset)
+    cfg["deepseek_adventure_preset"] = adventure_preset
+    cfg["deepseek_theme"] = normalize_theme(cfg.get("deepseek_theme", "default"))
     for key, default in TETRIS_KEY_DEFAULTS.items():
         cfg[key] = normalize_key_token(cfg.get(key, default), default)
     return cfg

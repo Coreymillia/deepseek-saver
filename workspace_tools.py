@@ -7,6 +7,8 @@ import json
 import os
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -383,7 +385,7 @@ def _tool_edit_file(workspace: str, args: dict) -> str:
     return f"Edited {rel}: replaced {count if replace_all else 1} occurrence(s)."
 
 
-def _tool_run_command(workspace: str, args: dict) -> str:
+def _tool_run_command(workspace: str, args: dict, cancel_event=None) -> str:
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return "Error: missing command."
@@ -397,8 +399,8 @@ def _tool_run_command(workspace: str, args: dict) -> str:
     env.setdefault("PAGER", "cat")
     env.setdefault("GIT_PAGER", "cat")
     env["TERM"] = "dumb"
-    output = ""
-    code: int | None = None
+    output_parts: list[str] = []
+    reader_done = threading.Event()
     try:
         proc = subprocess.Popen(
             [shell_bin, "-c", command],
@@ -411,24 +413,58 @@ def _tool_run_command(workspace: str, args: dict) -> str:
             start_new_session=True,
             env=env,
         )
-        try:
-            output, _ = proc.communicate(timeout=timeout)
-            code = proc.returncode
-        except subprocess.TimeoutExpired:
+
+        def read_output() -> None:
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        output_parts.append(line)
+            except Exception:
+                pass
+            finally:
+                reader_done.set()
+
+        threading.Thread(target=read_output, daemon=True).start()
+        cancelled = False
+        timed_out = False
+        start = time.monotonic()
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            if time.monotonic() - start >= timeout:
+                timed_out = True
+                break
+            time.sleep(0.05)
+        if proc.poll() is None:
             try:
                 os.killpg(os.getpgid(proc.pid), 15)
             except (OSError, ProcessLookupError):
-                pass
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
             try:
-                output, _ = proc.communicate(timeout=2)
-            except Exception:
-                pass
-            try:
-                os.killpg(os.getpgid(proc.pid), 9)
-            except (OSError, ProcessLookupError):
-                pass
-            code = proc.poll()
-            output = (output or "") + f"\n[command timed out after {timeout}s]"
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), 9)
+                except (OSError, ProcessLookupError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        reader_done.wait(1.0)
+        code = proc.poll()
+        output = "".join(output_parts)
+        if cancelled:
+            output += "\n[command cancelled by user]"
+        elif timed_out:
+            output += f"\n[command timed out after {timeout}s]"
     except Exception as exc:  # noqa: BLE001 - subprocess errors vary
         return f"Error running command: {exc}"
     output = _strip_ansi(output or "")
@@ -447,11 +483,13 @@ TOOL_EXECUTORS = {
 }
 
 
-def execute_tool(name: str, args: dict, workspace: str) -> str:
+def execute_tool(name: str, args: dict, workspace: str, cancel_event=None) -> str:
     executor = TOOL_EXECUTORS.get(name)
     if executor is None:
         return f"Error: unknown tool {name!r}."
     try:
+        if name == "run_command":
+            return executor(workspace, args, cancel_event=cancel_event)
         return executor(workspace, args)
     except Exception as exc:  # noqa: BLE001 - keep tool errors textual
         return f"Error: {exc}"

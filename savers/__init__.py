@@ -197,6 +197,13 @@ SAVERS = {
         "class": "DeepSeekWorkspace",
         "interactive": True,
     },
+    "deepseek_adventure": {
+        "name": "DeepSeek Adventure",
+        "description": "Choose-your-own-adventure stories with presets and persistent sessions (Esc to exit)",
+        "module": "deepseek_adventure",
+        "class": "DeepSeekAdventure",
+        "interactive": True,
+    },
 }
 
 

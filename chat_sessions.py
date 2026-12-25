@@ -29,11 +29,12 @@ def _sanitize_usage(raw) -> dict:
     return usage
 
 
-def load_store() -> dict:
+def load_store(path=None) -> dict:
     """Load saved chat sessions, returning an empty store on any problem."""
     store = {"active_id": None, "sessions": []}
+    path = path or appconfig.DEEPSEEK_CHAT_SESSIONS_PATH
     try:
-        data = json.loads(appconfig.DEEPSEEK_CHAT_SESSIONS_PATH.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, json.JSONDecodeError):
         return store
     if not isinstance(data, dict):
@@ -67,9 +68,10 @@ def load_store() -> dict:
                         and isinstance(msg.get("content"), str)
                         and msg.get("content")
                     ):
-                        messages.append(
-                            {"role": msg["role"], "content": msg["content"]}
-                        )
+                        entry_msg = {"role": msg["role"], "content": msg["content"]}
+                        if msg.get("hidden"):
+                            entry_msg["hidden"] = True
+                        messages.append(entry_msg)
             usage = _sanitize_usage(item.get("usage"))
             try:
                 cost = max(0.0, float(item.get("cost", 0.0) or 0.0))
@@ -104,7 +106,7 @@ def load_store() -> dict:
     return store
 
 
-def save_store(store: dict) -> None:
+def save_store(store: dict, path=None) -> None:
     """Persist sessions atomically, keeping the list bounded."""
     try:
         appconfig.ensure_state_dir()
@@ -120,7 +122,7 @@ def save_store(store: dict) -> None:
         if active_id and not any(s.get("id") == active_id for s in sessions):
             store["active_id"] = sessions[0]["id"] if sessions else None
 
-        path = appconfig.DEEPSEEK_CHAT_SESSIONS_PATH
+        path = path or appconfig.DEEPSEEK_CHAT_SESSIONS_PATH
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(store, indent=2) + "\n", encoding="utf-8")
         try:
@@ -132,7 +134,7 @@ def save_store(store: dict) -> None:
         pass
 
 
-def create_session(store: dict, persona_id: str = "") -> dict:
+def create_session(store: dict, persona_id: str = "", path=None) -> dict:
     """Create a fresh active session and persist it."""
     now = time.time()
     session_id = f"{int(now * 1000)}-{uuid.uuid4().hex[:6]}"
@@ -149,16 +151,16 @@ def create_session(store: dict, persona_id: str = "") -> dict:
     sessions = store.setdefault("sessions", [])
     sessions.insert(0, session)
     store["active_id"] = session_id
-    save_store(store)
+    save_store(store, path)
     return session
 
 
-def set_active(store: dict, session_id: str) -> dict | None:
+def set_active(store: dict, session_id: str, path=None) -> dict | None:
     """Make a saved session active and return it, or None if missing."""
     for session in store.get("sessions", []):
         if session.get("id") == session_id:
             store["active_id"] = session_id
-            save_store(store)
+            save_store(store, path)
             return session
     return None
 
@@ -168,7 +170,7 @@ def session_title(session: dict) -> str:
     messages = session.get("messages", [])
     for role in ("user", "assistant"):
         for msg in messages:
-            if msg.get("role") != role:
+            if msg.get("role") != role or msg.get("hidden"):
                 continue
             text = " ".join(str(msg.get("content", "")).split())
             if not text:

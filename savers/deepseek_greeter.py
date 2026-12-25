@@ -15,12 +15,26 @@ import time
 import pygame
 
 import config as appconfig
+import ui_theme
 from deepseek_chat import get_persona, request_greeting
 
 ACCENT = (0, 191, 255)
 TEXT = (236, 242, 255)
 DIM = (138, 154, 190)
 LINE = (52, 72, 112)
+BG_TOP = (10, 16, 34)
+BG_BOTTOM = (3, 5, 14)
+
+
+def apply_theme(theme_id: str) -> None:
+    global ACCENT, TEXT, DIM, LINE, BG_TOP, BG_BOTTOM
+    theme = ui_theme.get_theme(theme_id)
+    ACCENT = theme["accent"]
+    TEXT = theme["text"]
+    DIM = theme["dim"]
+    LINE = theme["line"]
+    BG_TOP = theme["bg_top"]
+    BG_BOTTOM = theme["bg_bottom"]
 
 
 class DeepSeekGreeter:
@@ -39,6 +53,8 @@ class DeepSeekGreeter:
         self.persona = get_persona(cfg.get("deepseek_persona", "neutral"))
         self.api_key = cfg.get("deepseek_api_key", "")
         self.thinking = cfg.get("deepseek_thinking", "off")
+        self.theme_id = ui_theme.normalize_theme(cfg.get("deepseek_theme"))
+        apply_theme(self.theme_id)
 
         self._started = time.monotonic()
         self.time = 0.0
@@ -73,8 +89,8 @@ class DeepSeekGreeter:
 
     def _build_background(self) -> pygame.Surface:
         bg = pygame.Surface((self.width, self.height))
-        top = (10, 16, 34)
-        bottom = (3, 5, 14)
+        top = BG_TOP
+        bottom = BG_BOTTOM
         bands = 40
         for band in range(bands):
             t = band / max(1, bands - 1)

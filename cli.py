@@ -24,6 +24,12 @@ import holiday_sync  # noqa: E402
 from overlay import deepseek_state  # noqa: E402
 from savers import SAVERS  # noqa: E402
 from deepseek_models import MODEL_IDS, model_name  # noqa: E402
+from adventure_presets import (  # noqa: E402
+    ADVENTURE_PRESET_IDS,
+    ADVENTURE_PRESETS,
+    adventure_preset_name,
+)
+from ui_theme import THEME_IDS, theme_label  # noqa: E402
 from deepseek_chat import (  # noqa: E402
     DEEPSEEK_THINKING_LABELS,
     DEEPSEEK_THINKING_MODES,
@@ -219,6 +225,7 @@ def print_status() -> None:
     print(f"  Workspace model: {model_name(cfg.get('deepseek_workspace_model'))}")
     print(f"  Workspace reason: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}")
     print(f"  Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}")
+    print(f"  UI theme:       {theme_label(cfg.get('deepseek_theme'))}")
     print(f"  Daemon:         running (PID {pid})" if pid else "  Daemon:         stopped")
     if pid and state.get("screensaver_active"):
         print("  Currently:      screensaver active")
@@ -241,7 +248,7 @@ def interactive_settings() -> int:
         print_status()
         return 0
 
-    def draw_menu(stdscr, items, selected, message):
+    def draw_menu(stdscr, items, selected, message, title=" System Screensaver "):
         stdscr.erase()
         h, w = stdscr.getmaxyx()
         cfg = appconfig.load_config()
@@ -254,7 +261,6 @@ def interactive_settings() -> int:
                 except curses.error:
                     pass
 
-        title = " System Screensaver "
         safe_add(0, max(0, (w - len(title)) // 2), title, curses.A_BOLD)
         safe_add(1, 2, "─" * max(0, w - 4), curses.A_DIM)
 
@@ -528,6 +534,68 @@ def interactive_settings() -> int:
             elif ch in ("\x1b", "q"):
                 return None
 
+    def choose_adventure_preset(stdscr, current: str) -> str | None:
+        names = list(ADVENTURE_PRESET_IDS)
+        selected = names.index(current) if current in names else 0
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            title = " Choose Adventure Preset "
+            try:
+                stdscr.addnstr(0, max(0, (w - len(title)) // 2), title, w - 1, curses.A_BOLD)
+                stdscr.addnstr(
+                    2,
+                    2,
+                    f"↑/↓ select   Enter choose   Esc cancel   [{selected + 1}/{len(names)}]",
+                    w - 3,
+                    curses.A_DIM,
+                )
+            except curses.error:
+                pass
+            list_top = 4
+            visible = max(1, h - 1 - list_top)
+            offset = 0
+            if len(names) > visible:
+                offset = max(0, min(selected - visible // 2, len(names) - visible))
+            for row, index in enumerate(range(offset, min(len(names), offset + visible))):
+                preset = ADVENTURE_PRESETS[index]
+                line = f" {preset['name']} — {preset['tagline']}"
+                attr = curses.A_REVERSE if index == selected else curses.A_NORMAL
+                try:
+                    stdscr.addnstr(list_top + row, 2, line.ljust(max(4, w - 5)), w - 4, attr)
+                except curses.error:
+                    pass
+            if len(names) > visible:
+                up = "▲" if offset > 0 else " "
+                down = "▼" if offset + visible < len(names) else " "
+                try:
+                    stdscr.addnstr(h - 1, 2, f"{up} more above   {down} more below", w - 3, curses.A_DIM)
+                except curses.error:
+                    pass
+            stdscr.refresh()
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                return None
+            if ch == curses.KEY_UP or ch == "k":
+                selected = (selected - 1) % len(names)
+            elif ch == curses.KEY_DOWN or ch == "j":
+                selected = (selected + 1) % len(names)
+            elif ch == curses.KEY_HOME:
+                selected = 0
+            elif ch == curses.KEY_END:
+                selected = len(names) - 1
+            elif ch == curses.KEY_PPAGE:
+                selected = max(0, selected - visible)
+            elif ch == curses.KEY_NPAGE:
+                selected = min(len(names) - 1, selected + visible)
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                return names[selected]
+            elif ch in ("\x1b", "q"):
+                return None
+
     def choose_saver(stdscr, current: str) -> str | None:
         names = list(SAVERS.keys())
         selected = names.index(current) if current in names else 0
@@ -712,290 +780,426 @@ def interactive_settings() -> int:
     def _main(stdscr):
         curses.curs_set(0)
         stdscr.keypad(True)
-        selected = 0
-        message = ""
-        while True:
-            cfg = appconfig.load_config()
-            items = [
+
+        def show_status(cfg):
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            lines = [
+                " System Screensaver Status",
+                " " + "─" * max(0, w - 4),
+                f" Timeout:        {appconfig.format_timeout(cfg['timeout_seconds'])}",
+                f" Screensaver:    {SAVERS[cfg['screensaver']]['name']} ({cfg['screensaver']})",
+                f" Run on boot:    {'On' if appconfig.autostart_enabled() else 'Off'}",
+                f" DeepSeek key:   {'Set' if cfg.get('deepseek_api_key') else 'Not set'}",
+                f" DeepSeek dot:   {'On' if cfg.get('deepseek_dot') else 'Off'} ({cfg.get('deepseek_dot_size', 4)} px)",
+                f" DeepSeek clock: {CLOCK_LABELS.get(cfg.get('deepseek_clock', 'off'), 'Off')}",
+                f" DeepSeek hols:  {len(cfg.get('deepseek_holidays', []))} dates",
+                f" DeepSeek now:   {deepseek_state(holidays=cfg.get('deepseek_holidays', []))[0]} (UTC)",
+                f" Chat persona:   {persona_name(cfg.get('deepseek_persona', 'neutral'))}",
+                f" Chat reasoning: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}",
+                f" Adventure:      {adventure_preset_name(cfg.get('deepseek_adventure_preset'))}",
+                f" Workspace model: {model_name(cfg.get('deepseek_workspace_model'))}",
+                f" Workspace reason: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}",
+                f" Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}",
+                f" UI theme:       {theme_label(cfg.get('deepseek_theme'))}",
+            ]
+            pid = daemon_running()
+            lines.append(f" Daemon:         running (PID {pid})" if pid else " Daemon:         stopped")
+            state = read_state()
+            if pid and state.get("screensaver_active"):
+                lines.append(" Currently:      screensaver active")
+            lines += [
+                f" Config:         {appconfig.CONFIG_PATH}",
+                f" Autostart:      {appconfig.AUTOSTART_PATH}",
+                f" Log:            {appconfig.LOG_PATH}",
+                "",
+                " Press any key to return",
+            ]
+            for i, line in enumerate(lines[: h - 1]):
+                try:
+                    stdscr.addnstr(i, 0, line, w - 1)
+                except curses.error:
+                    pass
+            stdscr.refresh()
+            stdscr.nodelay(False)
+            try:
+                stdscr.get_wch()
+            except curses.error:
+                pass
+
+        def menu_loop(title, items_fn, on_cycle, on_enter):
+            selected = 0
+            message = ""
+            while True:
+                cfg = appconfig.load_config()
+                items = items_fn(cfg)
+                if selected >= len(items):
+                    selected = max(0, len(items) - 1)
+                draw_menu(stdscr, items, selected, message, title)
+                message = ""
+                try:
+                    ch = stdscr.get_wch()
+                except curses.error:
+                    continue
+                except KeyboardInterrupt:
+                    return "__quit__"
+                action = items[selected][1]
+                if ch == curses.KEY_UP or ch == "k":
+                    selected = (selected - 1) % len(items)
+                elif ch == curses.KEY_DOWN or ch == "j":
+                    selected = (selected + 1) % len(items)
+                elif ch in ("q", "Q"):
+                    return "__quit__"
+                elif ch == curses.KEY_LEFT or ch == curses.KEY_RIGHT:
+                    msg = on_cycle(ch, action, cfg)
+                    if msg is not None:
+                        message = msg
+                elif ch in ("\n", "\r", curses.KEY_ENTER):
+                    result = on_enter(action, cfg)
+                    if result == "__quit__":
+                        return "__quit__"
+                    if result == "__back__":
+                        return message
+                    if isinstance(result, str):
+                        message = result
+
+        # --- Screensaver category ---
+        def screensaver_items(cfg):
+            return [
                 (f"Timeout: {appconfig.format_timeout(cfg['timeout_seconds'])}", "timeout"),
                 (f"Screensaver: {SAVERS[cfg['screensaver']]['name']}", "saver"),
                 (f"Run on boot: {'On' if appconfig.autostart_enabled() else 'Off'}", "boot"),
+                ("Preview now", "preview"),
+                ("Back", "__back__"),
+            ]
+
+        def screensaver_cycle(ch, action, cfg):
+            if action == "timeout":
+                minutes = max(1, round(cfg["timeout_seconds"] / 60))
+                minutes += 1 if ch == curses.KEY_RIGHT else -1
+                minutes = max(1, minutes)
+                cfg["timeout_seconds"] = minutes * 60
+                appconfig.save_config(cfg)
+                return f"Timeout set to {appconfig.format_timeout(cfg['timeout_seconds'])}"
+            if action == "saver":
+                names = list(SAVERS.keys())
+                current = cfg["screensaver"]
+                index = names.index(current) if current in names else 0
+                index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(names)
+                name = names[index]
+                cfg["screensaver"] = name
+                appconfig.save_config(cfg)
+                return f"Screensaver set to {SAVERS[name]['name']}"
+            return None
+
+        def screensaver_enter(action, cfg):
+            if action == "__back__":
+                return "__back__"
+            if action == "timeout":
+                current_minutes = max(1, round(cfg["timeout_seconds"] / 60))
+                value = prompt_number(
+                    stdscr, f"Timeout in minutes [{current_minutes}]:", current_minutes
+                )
+                if value is not None:
+                    cfg["timeout_seconds"] = value * 60
+                    appconfig.save_config(cfg)
+                    return f"Timeout set to {appconfig.format_timeout(cfg['timeout_seconds'])}"
+            elif action == "saver":
+                name = choose_saver(stdscr, cfg["screensaver"])
+                if name:
+                    cfg["screensaver"] = name
+                    appconfig.save_config(cfg)
+                    return f"Screensaver set to {SAVERS[name]['name']}"
+            elif action == "boot":
+                enabled = not appconfig.autostart_enabled()
+                appconfig.set_autostart(enabled)
+                cfg["run_on_boot"] = enabled
+                appconfig.save_config(cfg)
+                if enabled:
+                    return "Run on boot enabled (also starts on next login)"
+                return "Run on boot disabled (current daemon still running)"
+            elif action == "preview":
+                curses.def_prog_mode()
+                curses.endwin()
+                try:
+                    run_preview(cfg["screensaver"])
+                except Exception as exc:
+                    message = f"Preview failed: {exc}"
+                else:
+                    message = "Preview closed"
+                curses.reset_prog_mode()
+                curses.curs_set(0)
+                stdscr.keypad(True)
+                stdscr.clear()
+                return message
+            return None
+
+        # --- DeepSeek category ---
+        def deepseek_items(cfg):
+            return [
+                (f"DeepSeek API key: {'Set' if cfg.get('deepseek_api_key') else 'Not set'}", "deepseek_api_key"),
+                (f"Theme: {theme_label(cfg.get('deepseek_theme'))}", "deepseek_theme"),
+                (f"Chat persona: {persona_name(cfg.get('deepseek_persona', 'neutral'))}", "deepseek_persona"),
+                (f"Chat reasoning: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}", "deepseek_thinking"),
+                (f"Adventure preset: {adventure_preset_name(cfg.get('deepseek_adventure_preset'))}", "deepseek_adventure_preset"),
+                (f"Workspace model: {model_name(cfg.get('deepseek_workspace_model'))}", "deepseek_workspace_model"),
+                (f"Workspace reasoning: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}", "deepseek_workspace_thinking"),
+                (f"Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}", "deepseek_workspace_confirm"),
+                ("Open DeepSeek Workspace (Ctrl+Alt+D)", "workspace"),
                 (f"DeepSeek dot: {'On' if cfg.get('deepseek_dot') else 'Off'}", "deepseek_dot"),
                 (f"DeepSeek dot size: {cfg.get('deepseek_dot_size', 4)} px", "deepseek_dot_size"),
                 (f"DeepSeek clock: {CLOCK_LABELS.get(cfg.get('deepseek_clock', 'off'), 'Off')}", "deepseek_clock"),
                 (f"DeepSeek holidays: {len(cfg.get('deepseek_holidays', []))} dates (Enter: refresh)", "deepseek_holidays"),
-                (f"DeepSeek API key: {'Set' if cfg.get('deepseek_api_key') else 'Not set'}", "deepseek_api_key"),
-                (f"DeepSeek persona: {persona_name(cfg.get('deepseek_persona', 'neutral'))}", "deepseek_persona"),
-                (f"DeepSeek reasoning: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}", "deepseek_thinking"),
-                (f"DeepSeek workspace model: {model_name(cfg.get('deepseek_workspace_model'))}", "deepseek_workspace_model"),
-                (f"DeepSeek workspace reasoning: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}", "deepseek_workspace_thinking"),
-                (f"DeepSeek workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}", "deepseek_workspace_confirm"),
-                ("Open DeepSeek Workspace (Ctrl+Alt+D)", "workspace"),
+                ("Back", "__back__"),
+            ]
+
+        def deepseek_cycle(ch, action, cfg):
+            right = ch == curses.KEY_RIGHT
+            if action == "deepseek_dot":
+                cfg["deepseek_dot"] = not cfg.get("deepseek_dot", False)
+                appconfig.save_config(cfg)
+                return f"DeepSeek dot {'enabled' if cfg['deepseek_dot'] else 'disabled'}"
+            if action == "deepseek_dot_size":
+                size = int(cfg.get("deepseek_dot_size", 4))
+                size += 1 if right else -1
+                cfg["deepseek_dot_size"] = max(2, min(32, size))
+                appconfig.save_config(cfg)
+                return f"DeepSeek dot size: {cfg['deepseek_dot_size']} px"
+            if action == "deepseek_theme":
+                current = cfg.get("deepseek_theme", "default")
+                index = THEME_IDS.index(current) if current in THEME_IDS else 0
+                index = (index + (1 if right else -1)) % len(THEME_IDS)
+                cfg["deepseek_theme"] = THEME_IDS[index]
+                appconfig.save_config(cfg)
+                return f"Theme: {theme_label(cfg['deepseek_theme'])}"
+            if action == "deepseek_clock":
+                current = cfg.get("deepseek_clock", "off")
+                index = CLOCK_MODES.index(current) if current in CLOCK_MODES else 0
+                index = (index + (1 if right else -1)) % len(CLOCK_MODES)
+                cfg["deepseek_clock"] = CLOCK_MODES[index]
+                appconfig.save_config(cfg)
+                return f"DeepSeek clock: {CLOCK_LABELS[cfg['deepseek_clock']]}"
+            if action == "deepseek_persona":
+                current = cfg.get("deepseek_persona", "neutral")
+                index = PERSONA_IDS.index(current) if current in PERSONA_IDS else 0
+                index = (index + (1 if right else -1)) % len(PERSONA_IDS)
+                cfg["deepseek_persona"] = PERSONA_IDS[index]
+                appconfig.save_config(cfg)
+                return f"Chat persona: {persona_name(cfg['deepseek_persona'])}"
+            if action == "deepseek_thinking":
+                current = cfg.get("deepseek_thinking", "off")
+                index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
+                index = (index + (1 if right else -1)) % len(DEEPSEEK_THINKING_MODES)
+                cfg["deepseek_thinking"] = DEEPSEEK_THINKING_MODES[index]
+                appconfig.save_config(cfg)
+                return f"Chat reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_thinking']]}"
+            if action == "deepseek_adventure_preset":
+                current = cfg.get("deepseek_adventure_preset", ADVENTURE_PRESET_IDS[0])
+                index = ADVENTURE_PRESET_IDS.index(current) if current in ADVENTURE_PRESET_IDS else 0
+                index = (index + (1 if right else -1)) % len(ADVENTURE_PRESET_IDS)
+                cfg["deepseek_adventure_preset"] = ADVENTURE_PRESET_IDS[index]
+                appconfig.save_config(cfg)
+                return f"Adventure preset: {adventure_preset_name(cfg['deepseek_adventure_preset'])}"
+            if action == "deepseek_workspace_model":
+                current = cfg.get("deepseek_workspace_model", MODEL_IDS[0])
+                index = MODEL_IDS.index(current) if current in MODEL_IDS else 0
+                index = (index + (1 if right else -1)) % len(MODEL_IDS)
+                cfg["deepseek_workspace_model"] = MODEL_IDS[index]
+                appconfig.save_config(cfg)
+                return f"Workspace model: {model_name(cfg['deepseek_workspace_model'])}"
+            if action == "deepseek_workspace_thinking":
+                current = cfg.get("deepseek_workspace_thinking", "off")
+                index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
+                index = (index + (1 if right else -1)) % len(DEEPSEEK_THINKING_MODES)
+                cfg["deepseek_workspace_thinking"] = DEEPSEEK_THINKING_MODES[index]
+                appconfig.save_config(cfg)
+                return f"Workspace reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_workspace_thinking']]}"
+            if action == "deepseek_workspace_confirm":
+                modes = list(appconfig.WORKSPACE_CONFIRM_MODES)
+                current = cfg.get("deepseek_workspace_confirm", "once")
+                index = modes.index(current) if current in modes else 0
+                index = (index + (1 if right else -1)) % len(modes)
+                cfg["deepseek_workspace_confirm"] = modes[index]
+                appconfig.save_config(cfg)
+                return f"Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS[cfg['deepseek_workspace_confirm']]}"
+            return None
+
+        def deepseek_enter(action, cfg):
+            if action == "__back__":
+                return "__back__"
+            if action == "deepseek_dot":
+                cfg["deepseek_dot"] = not cfg.get("deepseek_dot", False)
+                appconfig.save_config(cfg)
+                return f"DeepSeek dot {'enabled' if cfg['deepseek_dot'] else 'disabled'}"
+            if action == "deepseek_dot_size":
+                value = prompt_number(
+                    stdscr,
+                    f"DeepSeek dot radius in px (2-32) [{cfg.get('deepseek_dot_size', 4)}]:",
+                    int(cfg.get("deepseek_dot_size", 4)),
+                )
+                if value is not None:
+                    cfg["deepseek_dot_size"] = max(2, min(32, value))
+                    appconfig.save_config(cfg)
+                    return f"DeepSeek dot size: {cfg['deepseek_dot_size']} px"
+                return None
+            if action == "deepseek_theme":
+                current = cfg.get("deepseek_theme", "default")
+                index = THEME_IDS.index(current) if current in THEME_IDS else 0
+                index = (index + 1) % len(THEME_IDS)
+                cfg["deepseek_theme"] = THEME_IDS[index]
+                appconfig.save_config(cfg)
+                return f"Theme: {theme_label(cfg['deepseek_theme'])}"
+            if action == "deepseek_clock":
+                current = cfg.get("deepseek_clock", "off")
+                index = CLOCK_MODES.index(current) if current in CLOCK_MODES else 0
+                index = (index + 1) % len(CLOCK_MODES)
+                cfg["deepseek_clock"] = CLOCK_MODES[index]
+                appconfig.save_config(cfg)
+                return f"DeepSeek clock: {CLOCK_LABELS[cfg['deepseek_clock']]}"
+            if action == "deepseek_holidays":
+                added, total, errors = refresh_holidays(cfg)
+                appconfig.save_config(cfg)
+                message = f"Holidays refreshed: {total} dates (+{added})" if total else "Holiday refresh failed"
+                if errors:
+                    message += " (some years unavailable)"
+                return message
+            if action == "deepseek_api_key":
+                value = prompt_text(
+                    stdscr,
+                    f"DeepSeek API key ({'currently set' if cfg.get('deepseek_api_key') else 'not set'}):",
+                    mask=True,
+                )
+                if value is not None and value.strip():
+                    cfg["deepseek_api_key"] = value.strip()
+                    appconfig.save_config(cfg)
+                    return "DeepSeek API key saved"
+                if value is not None:
+                    return "DeepSeek API key unchanged"
+                return None
+            if action == "deepseek_persona":
+                persona = choose_persona(stdscr, cfg.get("deepseek_persona", "neutral"))
+                if persona:
+                    cfg["deepseek_persona"] = persona
+                    appconfig.save_config(cfg)
+                    return f"Chat persona: {persona_name(persona)}"
+                return None
+            if action == "deepseek_thinking":
+                current = cfg.get("deepseek_thinking", "off")
+                index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
+                index = (index + 1) % len(DEEPSEEK_THINKING_MODES)
+                cfg["deepseek_thinking"] = DEEPSEEK_THINKING_MODES[index]
+                appconfig.save_config(cfg)
+                return f"Chat reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_thinking']]}"
+            if action == "deepseek_adventure_preset":
+                preset = choose_adventure_preset(stdscr, cfg.get("deepseek_adventure_preset"))
+                if preset:
+                    cfg["deepseek_adventure_preset"] = preset
+                    appconfig.save_config(cfg)
+                    return f"Adventure preset: {adventure_preset_name(preset)}"
+                return None
+            if action == "deepseek_workspace_model":
+                current = cfg.get("deepseek_workspace_model", MODEL_IDS[0])
+                index = MODEL_IDS.index(current) if current in MODEL_IDS else 0
+                index = (index + 1) % len(MODEL_IDS)
+                cfg["deepseek_workspace_model"] = MODEL_IDS[index]
+                appconfig.save_config(cfg)
+                return f"Workspace model: {model_name(cfg['deepseek_workspace_model'])}"
+            if action == "deepseek_workspace_thinking":
+                current = cfg.get("deepseek_workspace_thinking", "off")
+                index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
+                index = (index + 1) % len(DEEPSEEK_THINKING_MODES)
+                cfg["deepseek_workspace_thinking"] = DEEPSEEK_THINKING_MODES[index]
+                appconfig.save_config(cfg)
+                return f"Workspace reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_workspace_thinking']]}"
+            if action == "deepseek_workspace_confirm":
+                modes = list(appconfig.WORKSPACE_CONFIRM_MODES)
+                current = cfg.get("deepseek_workspace_confirm", "once")
+                index = modes.index(current) if current in modes else 0
+                index = (index + 1) % len(modes)
+                cfg["deepseek_workspace_confirm"] = modes[index]
+                appconfig.save_config(cfg)
+                return f"Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS[cfg['deepseek_workspace_confirm']]}"
+            if action == "workspace":
+                curses.def_prog_mode()
+                curses.endwin()
+                try:
+                    run_workspace()
+                except Exception as exc:
+                    message = f"Workspace failed: {exc}"
+                else:
+                    message = "Workspace closed"
+                curses.reset_prog_mode()
+                curses.curs_set(0)
+                stdscr.keypad(True)
+                stdscr.clear()
+                return message
+            return None
+
+        # --- Tetris category ---
+        def tetris_items(cfg):
+            return [
                 ("Tetris controls (Enter: remap)", "tetris_keys"),
-                ("Preview now", "preview"),
+                ("Back", "__back__"),
+            ]
+
+        def tetris_enter(action, cfg):
+            if action == "__back__":
+                return "__back__"
+            if action == "tetris_keys":
+                message = remap_tetris_keys(stdscr, cfg) or "Tetris controls closed"
+                curses.curs_set(0)
+                stdscr.keypad(True)
+                return message
+            return None
+
+        # --- Main menu ---
+        def main_items(cfg):
+            return [
+                (f"Screensaver — {SAVERS[cfg['screensaver']]['name']}", "cat_screensaver"),
+                ("DeepSeek", "cat_deepseek"),
+                ("Tetris", "cat_tetris"),
                 ("Status", "status"),
                 ("Quit", "quit"),
             ]
-            draw_menu(stdscr, items, selected, message)
-            message = ""
-            try:
-                ch = stdscr.get_wch()
-            except curses.error:
-                continue
-            except KeyboardInterrupt:
-                return
 
-            action = items[selected][1]
-            if ch == curses.KEY_UP or ch == "k":
-                selected = (selected - 1) % len(items)
-            elif ch == curses.KEY_DOWN or ch == "j":
-                selected = (selected + 1) % len(items)
-            elif ch in ("q", "Q"):
-                return
-            elif ch == curses.KEY_LEFT or ch == curses.KEY_RIGHT:
-                if action == "timeout":
-                    minutes = max(1, round(cfg["timeout_seconds"] / 60))
-                    minutes += 1 if ch == curses.KEY_RIGHT else -1
-                    minutes = max(1, minutes)
-                    cfg["timeout_seconds"] = minutes * 60
-                    appconfig.save_config(cfg)
-                    message = f"Timeout set to {appconfig.format_timeout(cfg['timeout_seconds'])}"
-                elif action == "saver":
-                    names = list(SAVERS.keys())
-                    current = cfg["screensaver"]
-                    index = names.index(current) if current in names else 0
-                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(names)
-                    name = names[index]
-                    cfg["screensaver"] = name
-                    appconfig.save_config(cfg)
-                    message = f"Screensaver set to {SAVERS[name]['name']}"
-                elif action == "deepseek_dot":
-                    cfg["deepseek_dot"] = not cfg.get("deepseek_dot", False)
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek dot {'enabled' if cfg['deepseek_dot'] else 'disabled'}"
-                elif action == "deepseek_dot_size":
-                    size = int(cfg.get("deepseek_dot_size", 4))
-                    size += 1 if ch == curses.KEY_RIGHT else -1
-                    cfg["deepseek_dot_size"] = max(2, min(32, size))
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek dot size: {cfg['deepseek_dot_size']} px"
-                elif action == "deepseek_clock":
-                    current = cfg.get("deepseek_clock", "off")
-                    index = CLOCK_MODES.index(current) if current in CLOCK_MODES else 0
-                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(CLOCK_MODES)
-                    cfg["deepseek_clock"] = CLOCK_MODES[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek clock: {CLOCK_LABELS[cfg['deepseek_clock']]}"
-                elif action == "deepseek_persona":
-                    current = cfg.get("deepseek_persona", "neutral")
-                    index = PERSONA_IDS.index(current) if current in PERSONA_IDS else 0
-                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(PERSONA_IDS)
-                    cfg["deepseek_persona"] = PERSONA_IDS[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek persona: {persona_name(cfg['deepseek_persona'])}"
-                elif action == "deepseek_thinking":
-                    current = cfg.get("deepseek_thinking", "off")
-                    index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
-                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(DEEPSEEK_THINKING_MODES)
-                    cfg["deepseek_thinking"] = DEEPSEEK_THINKING_MODES[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_thinking']]}"
-                elif action == "deepseek_workspace_model":
-                    current = cfg.get("deepseek_workspace_model", MODEL_IDS[0])
-                    index = MODEL_IDS.index(current) if current in MODEL_IDS else 0
-                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(MODEL_IDS)
-                    cfg["deepseek_workspace_model"] = MODEL_IDS[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek workspace model: {model_name(cfg['deepseek_workspace_model'])}"
-                elif action == "deepseek_workspace_thinking":
-                    current = cfg.get("deepseek_workspace_thinking", "off")
-                    index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
-                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(DEEPSEEK_THINKING_MODES)
-                    cfg["deepseek_workspace_thinking"] = DEEPSEEK_THINKING_MODES[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek workspace reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_workspace_thinking']]}"
-                elif action == "deepseek_workspace_confirm":
-                    modes = list(appconfig.WORKSPACE_CONFIRM_MODES)
-                    current = cfg.get("deepseek_workspace_confirm", "once")
-                    index = modes.index(current) if current in modes else 0
-                    index = (index + (1 if ch == curses.KEY_RIGHT else -1)) % len(modes)
-                    cfg["deepseek_workspace_confirm"] = modes[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS[cfg['deepseek_workspace_confirm']]}"
-            elif ch in ("\n", "\r", curses.KEY_ENTER):
-                if action == "quit":
-                    return
-                if action == "timeout":
-                    current_minutes = max(1, round(cfg["timeout_seconds"] / 60))
-                    value = prompt_number(
-                        stdscr, f"Timeout in minutes [{current_minutes}]:", current_minutes
-                    )
-                    if value is not None:
-                        cfg["timeout_seconds"] = value * 60
-                        appconfig.save_config(cfg)
-                        message = f"Timeout set to {appconfig.format_timeout(cfg['timeout_seconds'])}"
-                elif action == "saver":
-                    name = choose_saver(stdscr, cfg["screensaver"])
-                    if name:
-                        cfg["screensaver"] = name
-                        appconfig.save_config(cfg)
-                        message = f"Screensaver set to {SAVERS[name]['name']}"
-                elif action == "boot":
-                    enabled = not appconfig.autostart_enabled()
-                    appconfig.set_autostart(enabled)
-                    cfg["run_on_boot"] = enabled
-                    appconfig.save_config(cfg)
-                    if enabled:
-                        message = "Run on boot enabled (also starts on next login)"
-                    else:
-                        message = "Run on boot disabled (current daemon still running)"
-                elif action == "deepseek_dot":
-                    cfg["deepseek_dot"] = not cfg.get("deepseek_dot", False)
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek dot {'enabled' if cfg['deepseek_dot'] else 'disabled'}"
-                elif action == "deepseek_dot_size":
-                    value = prompt_number(
-                        stdscr,
-                        f"DeepSeek dot radius in px (2-32) [{cfg.get('deepseek_dot_size', 4)}]:",
-                        int(cfg.get("deepseek_dot_size", 4)),
-                    )
-                    if value is not None:
-                        cfg["deepseek_dot_size"] = max(2, min(32, value))
-                        appconfig.save_config(cfg)
-                        message = f"DeepSeek dot size: {cfg['deepseek_dot_size']} px"
-                elif action == "deepseek_clock":
-                    current = cfg.get("deepseek_clock", "off")
-                    index = CLOCK_MODES.index(current) if current in CLOCK_MODES else 0
-                    index = (index + 1) % len(CLOCK_MODES)
-                    cfg["deepseek_clock"] = CLOCK_MODES[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek clock: {CLOCK_LABELS[cfg['deepseek_clock']]}"
-                elif action == "deepseek_holidays":
-                    added, total, errors = refresh_holidays(cfg)
-                    appconfig.save_config(cfg)
-                    if total:
-                        message = f"Holidays refreshed: {total} dates (+{added})"
-                    else:
-                        message = "Holiday refresh failed"
-                    if errors:
-                        message += " (some years unavailable)"
-                elif action == "deepseek_api_key":
-                    value = prompt_text(
-                        stdscr,
-                        f"DeepSeek API key ({'currently set' if cfg.get('deepseek_api_key') else 'not set'}):",
-                        mask=True,
-                    )
-                    if value is not None and value.strip():
-                        cfg["deepseek_api_key"] = value.strip()
-                        appconfig.save_config(cfg)
-                        message = "DeepSeek API key saved"
-                    elif value is not None:
-                        message = "DeepSeek API key unchanged"
-                elif action == "deepseek_persona":
-                    persona = choose_persona(stdscr, cfg.get("deepseek_persona", "neutral"))
-                    if persona:
-                        cfg["deepseek_persona"] = persona
-                        appconfig.save_config(cfg)
-                        message = f"DeepSeek persona: {persona_name(persona)}"
-                elif action == "deepseek_thinking":
-                    current = cfg.get("deepseek_thinking", "off")
-                    index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
-                    index = (index + 1) % len(DEEPSEEK_THINKING_MODES)
-                    cfg["deepseek_thinking"] = DEEPSEEK_THINKING_MODES[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_thinking']]}"
-                elif action == "deepseek_workspace_model":
-                    current = cfg.get("deepseek_workspace_model", MODEL_IDS[0])
-                    index = MODEL_IDS.index(current) if current in MODEL_IDS else 0
-                    index = (index + 1) % len(MODEL_IDS)
-                    cfg["deepseek_workspace_model"] = MODEL_IDS[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek workspace model: {model_name(cfg['deepseek_workspace_model'])}"
-                elif action == "deepseek_workspace_thinking":
-                    current = cfg.get("deepseek_workspace_thinking", "off")
-                    index = DEEPSEEK_THINKING_MODES.index(current) if current in DEEPSEEK_THINKING_MODES else 0
-                    index = (index + 1) % len(DEEPSEEK_THINKING_MODES)
-                    cfg["deepseek_workspace_thinking"] = DEEPSEEK_THINKING_MODES[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek workspace reasoning: {DEEPSEEK_THINKING_LABELS[cfg['deepseek_workspace_thinking']]}"
-                elif action == "deepseek_workspace_confirm":
-                    modes = list(appconfig.WORKSPACE_CONFIRM_MODES)
-                    current = cfg.get("deepseek_workspace_confirm", "once")
-                    index = modes.index(current) if current in modes else 0
-                    index = (index + 1) % len(modes)
-                    cfg["deepseek_workspace_confirm"] = modes[index]
-                    appconfig.save_config(cfg)
-                    message = f"DeepSeek workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS[cfg['deepseek_workspace_confirm']]}"
-                elif action == "workspace":
-                    curses.def_prog_mode()
-                    curses.endwin()
-                    try:
-                        run_workspace()
-                    except Exception as exc:
-                        message = f"Workspace failed: {exc}"
-                    else:
-                        message = "Workspace closed"
-                    curses.reset_prog_mode()
-                    curses.curs_set(0)
-                    stdscr.keypad(True)
-                    stdscr.clear()
-                elif action == "tetris_keys":
-                    message = remap_tetris_keys(stdscr, cfg) or "Tetris controls closed"
-                    curses.curs_set(0)
-                    stdscr.keypad(True)
-                elif action == "preview":
-                    curses.def_prog_mode()
-                    curses.endwin()
-                    try:
-                        run_preview(cfg["screensaver"])
-                    except Exception as exc:
-                        message = f"Preview failed: {exc}"
-                    else:
-                        message = "Preview closed"
-                    curses.reset_prog_mode()
-                    curses.curs_set(0)
-                    stdscr.keypad(True)
-                    stdscr.clear()
-                elif action == "status":
-                    stdscr.erase()
-                    h, w = stdscr.getmaxyx()
-                    lines = [
-                        " System Screensaver Status",
-                        " " + "─" * max(0, w - 4),
-                        f" Timeout:        {appconfig.format_timeout(cfg['timeout_seconds'])}",
-                        f" Screensaver:    {SAVERS[cfg['screensaver']]['name']} ({cfg['screensaver']})",
-                        f" Run on boot:    {'On' if appconfig.autostart_enabled() else 'Off'}",
-                        f" DeepSeek dot:   {'On' if cfg.get('deepseek_dot') else 'Off'} ({cfg.get('deepseek_dot_size', 4)} px)",
-                        f" DeepSeek clock: {CLOCK_LABELS.get(cfg.get('deepseek_clock', 'off'), 'Off')}",
-                        f" DeepSeek hols:  {len(cfg.get('deepseek_holidays', []))} dates",
-                        f" DeepSeek now:   {deepseek_state(holidays=cfg.get('deepseek_holidays', []))[0]} (UTC)",
-                        f" DeepSeek key:   {'Set' if cfg.get('deepseek_api_key') else 'Not set'}",
-                        f" DeepSeek who:   {persona_name(cfg.get('deepseek_persona', 'neutral'))}",
-                        f" DeepSeek think: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_thinking', 'off'), 'Off')}",
-                        f" Workspace model: {model_name(cfg.get('deepseek_workspace_model'))}",
-                        f" Workspace reason: {DEEPSEEK_THINKING_LABELS.get(cfg.get('deepseek_workspace_thinking', 'off'), 'Off')}",
-                        f" Workspace confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(cfg.get('deepseek_workspace_confirm', 'once'), 'Once per session')}",
-                    ]
-                    pid = daemon_running()
-                    lines.append(f" Daemon:         running (PID {pid})" if pid else " Daemon:         stopped")
-                    state = read_state()
-                    if pid and state.get("screensaver_active"):
-                        lines.append(" Currently:      screensaver active")
-                    lines += [
-                        f" Config:         {appconfig.CONFIG_PATH}",
-                        f" Autostart:      {appconfig.AUTOSTART_PATH}",
-                        f" Log:            {appconfig.LOG_PATH}",
-                        "",
-                        " Press any key to return",
-                    ]
-                    for i, line in enumerate(lines[:h - 1]):
-                        try:
-                            stdscr.addnstr(i, 0, line, w - 1)
-                        except curses.error:
-                            pass
-                    stdscr.refresh()
-                    stdscr.nodelay(False)
-                    stdscr.get_wch()
+        def main_enter(action, cfg):
+            if action == "cat_screensaver":
+                result = menu_loop(
+                    " Screensaver ",
+                    screensaver_items,
+                    screensaver_cycle,
+                    screensaver_enter,
+                )
+                return "__quit__" if result == "__quit__" else None
+            if action == "cat_deepseek":
+                result = menu_loop(
+                    " DeepSeek ",
+                    deepseek_items,
+                    deepseek_cycle,
+                    deepseek_enter,
+                )
+                return "__quit__" if result == "__quit__" else None
+            if action == "cat_tetris":
+                result = menu_loop(
+                    " Tetris ",
+                    tetris_items,
+                    lambda ch, action, cfg: None,
+                    tetris_enter,
+                )
+                return "__quit__" if result == "__quit__" else None
+            if action == "status":
+                show_status(cfg)
+                return None
+            if action == "quit":
+                return "__quit__"
+            return None
+
+        menu_loop(
+            " System Screensaver ",
+            main_items,
+            lambda ch, action, cfg: None,
+            main_enter,
+        )
 
     try:
         curses.wrapper(_main)

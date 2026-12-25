@@ -68,7 +68,10 @@ def draw_indicator_line(
     now: datetime | None = None,
     min_x: int = 0,
     gap: int = 8,
-    badge: bool = True,
+    badge: bool = False,
+    off_peak_color=None,
+    peak_color=None,
+    halo_color=(0, 0, 0),
 ) -> int:
     """Draw the status dot and/or UTC clock on a single line.
 
@@ -86,7 +89,10 @@ def draw_indicator_line(
         return right_x
 
     now = now or datetime.now(timezone.utc)
-    _phase, color = deepseek_state(now, holidays)
+    if is_deepseek_peak(now, holidays):
+        color = peak_color if peak_color is not None else PEAK_COLOR
+    else:
+        color = off_peak_color if off_peak_color is not None else OFF_PEAK_COLOR
     dot_radius = max(1, int(dot_radius))
     halo = dot_radius + 2
     dot_w = halo * 2
@@ -121,8 +127,8 @@ def draw_indicator_line(
         left = clock_x
     if dot_fits:
         dot_center = (right_x - halo, center_y)
-        # Dark halo keeps the status dot visible over bright savers.
-        pygame.draw.circle(screen, (0, 0, 0), dot_center, halo)
+        # Halo keeps the status dot visible over the background.
+        pygame.draw.circle(screen, halo_color, dot_center, halo)
         pygame.draw.circle(screen, color, dot_center, dot_radius)
         left = min(left, right_x - dot_w)
     return left
@@ -189,12 +195,9 @@ class DeepSeekOverlay:
                 return
             text = format_utc_clock(now, self.clock_mode)
             label = font.render(text, True, color)
-            bg = pygame.Surface((label.get_width() + 12, label.get_height() + 6), pygame.SRCALPHA)
-            bg.fill((0, 0, 0, 140))
-            x = self.width - margin - bg.get_width()
+            x = self.width - margin - label.get_width()
             if self.show_dot:
                 x -= (dot_radius * 2 + 8)
             y = margin
             x = max(0, x)
-            screen.blit(bg, (x, y))
-            screen.blit(label, (x + 6, y + 3))
+            screen.blit(label, (x, y))

@@ -16,6 +16,7 @@ import difflib
 import os
 import re
 import shutil
+import shlex
 import signal
 import subprocess
 import sys
@@ -30,6 +31,7 @@ import clipboard
 import config as appconfig
 import workspace_store
 import workspace_tools
+import ui_theme
 from deepseek_chat import (
     DEEPSEEK_THINKING_LABELS,
     DEEPSEEK_THINKING_MODES,
@@ -74,6 +76,79 @@ ROW_BG = (20, 27, 50)
 ROW_SELECTED = (20, 42, 68)
 GOLD = (255, 214, 110)
 ERROR_TEXT = (255, 130, 146)
+BG_TOP = (10, 16, 34)
+BG_BOTTOM = (3, 5, 14)
+BTN_BG = (18, 26, 48)
+ACCENT_FG = (4, 10, 20)
+OVERLAY_DIM = (2, 4, 10, 190)
+SCROLL_TRACK = (20, 28, 49)
+SELECTION_BG = (28, 70, 120)
+SELECTION_PANEL_BG = (40, 86, 140)
+USER_TEXT = (244, 247, 255)
+ASSISTANT_TEXT = (246, 249, 255)
+TOOL_CALL_TEXT = (206, 224, 240)
+SHELL_CMD_TEXT = (248, 240, 214)
+DONE_FG = (126, 220, 160)
+DONE_TEXT = (150, 196, 166)
+DENY_BG = (46, 24, 32)
+PEAK_COLOR = (255, 70, 70)
+
+
+def apply_theme(theme_id: str) -> None:
+    global ACCENT, TEXT, DIM, OUTPUT_TEXT, NARRATION_TEXT, USER_BG, USER_BORDER
+    global TOOL_CALL_BG, TOOL_CALL_BORDER, TOOL_RESULT_BG, TOOL_RESULT_BORDER
+    global SHELL_CMD_BG, SHELL_CMD_BORDER, SHELL_OUT_BG
+    global ERROR_BG, ERROR_BORDER, ERROR_TEXT, DIFF_DEL_BG, DIFF_DEL_FG
+    global DIFF_ADD_BG, DIFF_ADD_FG, LINE, INPUT_BG, PANEL_BG, ROW_BG
+    global ROW_SELECTED, GOLD
+    global BG_TOP, BG_BOTTOM, BTN_BG, ACCENT_FG, OVERLAY_DIM, SCROLL_TRACK
+    global SELECTION_BG, SELECTION_PANEL_BG, USER_TEXT, ASSISTANT_TEXT
+    global TOOL_CALL_TEXT, SHELL_CMD_TEXT, DONE_FG, DONE_TEXT, DENY_BG, PEAK_COLOR
+    theme = ui_theme.get_theme(theme_id)
+    ACCENT = theme["accent"]
+    TEXT = theme["text"]
+    DIM = theme["dim"]
+    OUTPUT_TEXT = theme["output_text"]
+    NARRATION_TEXT = theme["narration_text"]
+    USER_BG = theme["user_panel_bg"]
+    USER_BORDER = theme["user_panel_border"]
+    TOOL_CALL_BG = theme["tool_call_bg"]
+    TOOL_CALL_BORDER = theme["tool_call_border"]
+    TOOL_RESULT_BG = theme["tool_result_bg"]
+    TOOL_RESULT_BORDER = theme["tool_result_border"]
+    SHELL_CMD_BG = theme["shell_cmd_bg"]
+    SHELL_CMD_BORDER = theme["shell_cmd_border"]
+    SHELL_OUT_BG = theme["shell_out_bg"]
+    ERROR_BG = theme["panel_error_bg"]
+    ERROR_BORDER = theme["panel_error_border"]
+    ERROR_TEXT = theme["panel_error_text"]
+    DIFF_DEL_BG = theme["diff_del_bg"]
+    DIFF_DEL_FG = theme["diff_del_fg"]
+    DIFF_ADD_BG = theme["diff_add_bg"]
+    DIFF_ADD_FG = theme["diff_add_fg"]
+    LINE = theme["line"]
+    INPUT_BG = theme["input_bg"]
+    PANEL_BG = theme["panel_bg"]
+    ROW_BG = theme["row_bg"]
+    ROW_SELECTED = theme["row_selected"]
+    GOLD = theme["gold"]
+    BG_TOP = theme["bg_top"]
+    BG_BOTTOM = theme["bg_bottom"]
+    BTN_BG = theme["button_bg"]
+    ACCENT_FG = theme["accent_fg"]
+    OVERLAY_DIM = theme["overlay_dim"]
+    SCROLL_TRACK = theme["scroll_track"]
+    SELECTION_BG = theme["selection_bg"]
+    SELECTION_PANEL_BG = theme["selection_panel_bg"]
+    USER_TEXT = theme["user_text"]
+    ASSISTANT_TEXT = theme["assistant_text"]
+    TOOL_CALL_TEXT = theme["tool_call_text"]
+    SHELL_CMD_TEXT = theme["shell_cmd_text"]
+    DONE_FG = theme["done_fg"]
+    DONE_TEXT = theme["done_text"]
+    DENY_BG = theme["deny_bg"]
+    PEAK_COLOR = theme["peak_color"]
+
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 MAX_SHELL_OUTPUT_CHARS = 60_000
@@ -113,6 +188,8 @@ class DeepSeekWorkspace:
         self.clock_mode = clock_mode if clock_mode in ("off", "24h", "12h") else "off"
         self.dot_radius = max(1, int(cfg.get("deepseek_dot_size", 4)))
         self.model_id = normalize_model_id(cfg.get("deepseek_workspace_model"))
+        self.theme_id = ui_theme.normalize_theme(cfg.get("deepseek_theme"))
+        apply_theme(self.theme_id)
         self.confirm_mode = cfg.get("deepseek_workspace_confirm", "once")
         if self.confirm_mode not in appconfig.WORKSPACE_CONFIRM_MODES:
             self.confirm_mode = "once"
@@ -138,6 +215,7 @@ class DeepSeekWorkspace:
         self._tool_result = None
         self._tool_running = False
         self._tool_running_name = ""
+        self._tool_cancel_event = None
         self._follow_bottom = False
         self._agent_done = False
         self._agent_done_text = "Done"
@@ -196,10 +274,17 @@ class DeepSeekWorkspace:
         self.button_h = max(22, min(30, self.header_h + 4))
         self.button_y = self.header_top + (self.header_h - self.button_h) // 2
         self.row2_y = self.header_top + self.header_h + max(4, int(6 * self.scale))
+        self.row2_button_h = max(20, int(self.unit * 0.048))
         self.row2_h = max(
             self.path_font.get_height() if self.path_font else 14,
             self.mono_small.get_height() if self.mono_small else 12,
+            self.row2_button_h,
         )
+        self.ctx_reserved_width = (
+            self.mono_small.size("CTX 999.9k/1.0M (100%)")[0]
+            if self.mono_small
+            else 160
+        ) + max(8, int(10 * self.scale))
         self.header_line_y = self.row2_y + self.row2_h + max(5, int(7 * self.scale))
         self.transcript_top = self.header_line_y + max(6, int(8 * self.scale))
 
@@ -215,6 +300,7 @@ class DeepSeekWorkspace:
         )
         self.transcript_bottom = self.input_rect.y - max(6, int(8 * self.scale))
 
+        self.theme_rect = pygame.Rect(0, 0, 0, 0)
         self.reasoning_rect = pygame.Rect(0, 0, 0, 0)
         self.model_rect = pygame.Rect(0, 0, 0, 0)
         self.mode_rect = pygame.Rect(0, 0, 0, 0)
@@ -249,6 +335,8 @@ class DeepSeekWorkspace:
         self.picker_open = False
         self.picker_dir = self.workspace
         self.picker_path_text = ""
+        self.picker_mode = "browse"
+        self.picker_new_name = ""
         self.picker_selected = 0
         self.picker_scroll = 0
         self.picker_message = ""
@@ -265,8 +353,8 @@ class DeepSeekWorkspace:
     # --- setup helpers ---
     def _build_background(self) -> pygame.Surface:
         bg = pygame.Surface((self.width, self.height))
-        top = (10, 16, 34)
-        bottom = (3, 5, 14)
+        top = BG_TOP
+        bottom = BG_BOTTOM
         bands = 40
         for band in range(bands):
             t = band / max(1, bands - 1)
@@ -306,7 +394,7 @@ class DeepSeekWorkspace:
             "WORKSPACE",
             f"MODE: {self.mode.upper()}",
             f"MODEL: {model_short(self.model_id)}",
-            f"REASONING: {DEEPSEEK_THINKING_LABELS.get(self.thinking, 'Off').upper()}",
+            f"REASON: {DEEPSEEK_THINKING_LABELS.get(self.thinking, 'Off').upper()}",
         )
         widths = []
         for label in labels:
@@ -331,6 +419,17 @@ class DeepSeekWorkspace:
         reasoning_w = widths[3]
         self.reasoning_rect = pygame.Rect(
             reasoning_right - reasoning_w, self.button_y, reasoning_w, self.button_h
+        )
+        theme_label = f"THEME: {ui_theme.theme_label(self.theme_id).upper()}"
+        theme_w = max(
+            60,
+            (self.button_font.size(theme_label)[0] if self.button_font else 80)
+            + pad * 2,
+        )
+        theme_right = self.width - self.margin_x - self.ctx_reserved_width
+        theme_y = self.row2_y + (self.row2_h - self.row2_button_h) // 2
+        self.theme_rect = pygame.Rect(
+            theme_right - theme_w, theme_y, theme_w, self.row2_button_h
         )
 
     def _load_workspace_entry(self) -> None:
@@ -552,9 +651,13 @@ class DeepSeekWorkspace:
         self._last_stream_save = 0.0
         self._pending_tool_calls = []
         self._pending_tool_index = 0
+        cancel_event = self._tool_cancel_event
+        if cancel_event is not None:
+            cancel_event.set()
         self._confirm = None
         self._tool_running = False
         self._tool_running_name = ""
+        self._tool_cancel_event = None
         self._agent_turns = 0
         self._agent_done = False
         self.busy = False
@@ -807,6 +910,77 @@ class DeepSeekWorkspace:
             self._follow_bottom = False
             self.scroll_offset = max(0.0, final_y)
 
+    def _cancel_agent(self) -> None:
+        was_active = bool(
+            self.busy or self._tool_running or self._confirm is not None
+        )
+        pending_calls = list(self._pending_tool_calls)
+        with self._lock:
+            buffered = self._stream_buffer
+            self._request_seq += 1
+            self._result = None
+            self._stream_buffer = ""
+            self._tool_result = None
+            cancel_event = self._tool_cancel_event
+            self._tool_cancel_event = None
+        if cancel_event is not None:
+            cancel_event.set()
+        # Keep any text already streamed for this turn.
+        if buffered and buffered != self._stream_text:
+            self._apply_stream_buffer(buffered)
+        if self._stream_msg is not None:
+            partial = (self._stream_msg.get("content") or "").strip()
+            if partial:
+                self._stream_msg["content"] = partial
+                self._stream_msg.pop("_streaming", None)
+                self._layout_message(self._stream_msg)
+                self._persist_stream_partial(partial)
+            else:
+                try:
+                    self.messages.remove(self._stream_msg)
+                except ValueError:
+                    pass
+        # Close out tool calls that were pending/awaiting confirmation so the
+        # conversation history remains valid for the next prompt.
+        existing_results = {
+            m.get("tool_call_id")
+            for m in self.messages
+            if m.get("role") == "tool" and isinstance(m.get("tool_call_id"), str)
+        }
+        for index, call in enumerate(pending_calls):
+            if not isinstance(call, dict):
+                continue
+            call_id = call.get("id")
+            if not isinstance(call_id, str) or not call_id:
+                call_id = f"call_{index}"
+                call["id"] = call_id
+            if call_id in existing_results:
+                continue
+            function = (
+                call.get("function")
+                if isinstance(call.get("function"), dict)
+                else {}
+            )
+            name = (
+                function.get("name")
+                if isinstance(function.get("name"), str)
+                else "tool"
+            )
+            self._append_tool_result(
+                call_id, name, "Tool execution cancelled by user."
+            )
+            existing_results.add(call_id)
+        self._pending_tool_calls = []
+        self._pending_tool_index = 0
+        self._confirm = None
+        self._tool_running = False
+        self._tool_running_name = ""
+        self._agent_done = False
+        self.busy = False
+        self._reset_stream_state()
+        if was_active:
+            self._notice_message("Stopped")
+
     def _working_indicator(self) -> tuple[str, str] | None:
         if self._confirm is not None:
             return ("Waiting for confirmation...", DIM)
@@ -877,12 +1051,16 @@ class DeepSeekWorkspace:
         self._tool_running = True
         self._tool_running_name = name
         workspace = self.workspace
+        cancel_event = threading.Event()
+        self._tool_cancel_event = cancel_event
         with self._lock:
             token = self._request_seq
 
         def worker() -> None:
             try:
-                content = workspace_tools.execute_tool(name, args, workspace)
+                content = workspace_tools.execute_tool(
+                    name, args, workspace, cancel_event=cancel_event
+                )
             except Exception as exc:  # noqa: BLE001 - keep tool errors textual
                 content = f"Error: {exc}"
             with self._lock:
@@ -918,6 +1096,10 @@ class DeepSeekWorkspace:
 
     def _handle_confirm_event(self, event) -> bool:
         if event.type == pygame.KEYDOWN:
+            mod = getattr(event, "mod", 0)
+            if event.key == pygame.K_c and (mod & pygame.KMOD_CTRL):
+                self._cancel_agent()
+                return False
             if event.key in (
                 pygame.K_RETURN,
                 pygame.K_KP_ENTER,
@@ -1075,6 +1257,20 @@ class DeepSeekWorkspace:
                 self._shell_thread.join(timeout=1.0)
 
     # --- workspace picker ---
+    @staticmethod
+    def _format_size(size: int) -> str:
+        try:
+            value = max(0, int(size))
+        except (TypeError, ValueError):
+            value = 0
+        if value < 1024:
+            return f"{value} B"
+        if value < 1024 * 1024:
+            return f"{value / 1024:.1f} KB"
+        if value < 1024 * 1024 * 1024:
+            return f"{value / (1024 * 1024):.1f} MB"
+        return f"{value / (1024 * 1024 * 1024):.1f} GB"
+
     def _rebuild_picker(self) -> None:
         rows: list[dict] = []
         browse = Path(self.picker_dir)
@@ -1082,6 +1278,13 @@ class DeepSeekWorkspace:
             {
                 "kind": "use",
                 "label": f"Use this folder: {self.picker_dir}",
+                "path": self.picker_dir,
+            }
+        )
+        rows.append(
+            {
+                "kind": "new_folder",
+                "label": f"+ New folder in {self.picker_dir}",
                 "path": self.picker_dir,
             }
         )
@@ -1104,14 +1307,22 @@ class DeepSeekWorkspace:
         except OSError:
             pass
         dirs: list[str] = []
+        files: list[tuple[str, int]] = []
         try:
             for child in os.scandir(self.picker_dir):
                 try:
                     if child.is_dir(follow_symlinks=True):
                         dirs.append(child.name)
+                    else:
+                        try:
+                            size = child.stat().st_size
+                        except OSError:
+                            size = 0
+                        files.append((child.name, size))
                 except OSError:
                     continue
             dirs.sort(key=str.lower)
+            files.sort(key=lambda item: item[0].lower())
         except OSError as exc:
             self.picker_message = f"Cannot read folder: {exc}"
         for name in dirs:
@@ -1119,6 +1330,14 @@ class DeepSeekWorkspace:
                 {
                     "kind": "enter",
                     "label": f"▸ {name}/",
+                    "path": os.path.join(self.picker_dir, name),
+                }
+            )
+        for name, size in files:
+            rows.append(
+                {
+                    "kind": "file",
+                    "label": f"  {name}  ({self._format_size(size)})",
                     "path": os.path.join(self.picker_dir, name),
                 }
             )
@@ -1135,6 +1354,8 @@ class DeepSeekWorkspace:
         self.picker_open = True
         self.picker_dir = self.workspace
         self.picker_path_text = ""
+        self.picker_mode = "browse"
+        self.picker_new_name = ""
         self.picker_selected = 0
         self.picker_scroll = 0
         self.picker_message = ""
@@ -1144,6 +1365,8 @@ class DeepSeekWorkspace:
     def _close_picker(self) -> None:
         self.picker_open = False
         self.picker_path_text = ""
+        self.picker_mode = "browse"
+        self.picker_new_name = ""
         self.picker_message = ""
         self._picker_rows = []
 
@@ -1167,11 +1390,70 @@ class DeepSeekWorkspace:
         self._notice_message(f"Workspace: {self._display_path(self.workspace)}")
         return True
 
+    def _start_new_folder_mode(self) -> None:
+        self.picker_mode = "new_folder"
+        self.picker_new_name = ""
+        self.picker_message = ""
+
+    def _create_new_folder(self) -> None:
+        name = self.picker_new_name.strip()
+        if not name:
+            self.picker_message = "Enter a folder name."
+            return
+        if any(sep in name for sep in ("/", "\\")) or name in (".", ".."):
+            self.picker_message = "Invalid folder name."
+            return
+        target = Path(self.picker_dir) / name
+        if target.exists():
+            self.picker_message = f"Folder already exists: {name}"
+            return
+        try:
+            target.mkdir()
+        except OSError as exc:
+            self.picker_message = f"Could not create folder: {exc}"
+            return
+        resolved = str(target.resolve())
+        self.picker_mode = "browse"
+        self.picker_new_name = ""
+        self.picker_dir = resolved
+        self.picker_path_text = ""
+        self.picker_selected = 0
+        self.picker_scroll = 0
+        self.picker_message = f"Created folder: {name}"
+        self._rebuild_picker()
+
+    def _insert_file_reference(self, full_path: str) -> None:
+        try:
+            root = Path(self.workspace).resolve()
+            rel = Path(full_path).resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            self.picker_message = (
+                "Choose this folder as the workspace before inserting files."
+            )
+            return
+        if self.mode == "shell":
+            ref = shlex.quote(rel)
+        else:
+            ref = f"@{rel}"
+        if self.input_text and not self.input_text.endswith((" ", "\t", "\n")):
+            self.input_text += " "
+        room = self.MAX_INPUT_LEN - len(self.input_text)
+        if room <= 0:
+            self.picker_message = "Prompt is full."
+            return
+        self.input_text += ref[:room]
+        self._close_picker()
+        self._notice_message(f"Inserted {ref}")
+
     def _activate_picker_row(self, row: dict) -> None:
         kind = row.get("kind")
         path = row.get("path", "")
         if kind in ("use", "recent"):
             self._select_workspace(path)
+        elif kind == "new_folder":
+            self._start_new_folder_mode()
+        elif kind == "file":
+            self._insert_file_reference(path)
         elif kind == "enter":
             if Path(path).is_dir():
                 self.picker_dir = path
@@ -1195,6 +1477,50 @@ class DeepSeekWorkspace:
         self._select_workspace(str(candidate))
 
     def _handle_picker_event(self, event) -> bool:
+        if self.picker_mode == "new_folder":
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    self.picker_mode = "browse"
+                    self.picker_new_name = ""
+                    self.picker_message = ""
+                    return False
+                if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+                    self._create_new_folder()
+                    return False
+                if event.key == pygame.K_BACKSPACE:
+                    self.picker_new_name = self.picker_new_name[:-1]
+                    return False
+                mod = getattr(event, "mod", 0)
+                if event.key == pygame.K_v and mod & pygame.KMOD_CTRL:
+                    clip = self._read_clipboard()
+                    if clip:
+                        clean = "".join(
+                            c if c.isprintable() and c not in "\r\n" else " "
+                            for c in clip
+                        )
+                        self.picker_new_name = (
+                            self.picker_new_name + clean[:200]
+                        )[:200]
+                    return False
+                if event.unicode:
+                    ch = event.unicode
+                    if ch == "\x15":
+                        self.picker_new_name = ""
+                    elif (
+                        ch.isprintable()
+                        and ch not in ("\n", "\r", "\t")
+                        and len(self.picker_new_name) < 200
+                    ):
+                        self.picker_new_name += ch
+                return False
+            if (
+                event.type == pygame.MOUSEBUTTONDOWN
+                and event.button == 1
+                and not self._picker_panel.collidepoint(event.pos)
+            ):
+                self._close_picker()
+            return False
+
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
                 self._close_picker()
@@ -1235,6 +1561,9 @@ class DeepSeekWorkspace:
                 self._ensure_picker_visible()
                 return False
             mod = getattr(event, "mod", 0)
+            if event.key == pygame.K_n and mod & pygame.KMOD_CTRL:
+                self._start_new_folder_mode()
+                return False
             if event.key == pygame.K_v and mod & pygame.KMOD_CTRL:
                 clip = self._read_clipboard()
                 if clip:
@@ -1425,6 +1754,21 @@ class DeepSeekWorkspace:
             f"Reasoning: {DEEPSEEK_THINKING_LABELS.get(self.thinking, self.thinking)}"
         )
 
+    def _cycle_theme(self) -> None:
+        ids = list(ui_theme.THEME_IDS)
+        if self.theme_id in ids:
+            index = (ids.index(self.theme_id) + 1) % len(ids)
+        else:
+            index = 0
+        self.theme_id = ids[index]
+        apply_theme(self.theme_id)
+        cfg = appconfig.load_config()
+        cfg["deepseek_theme"] = self.theme_id
+        appconfig.save_config(cfg)
+        self.bg = self._build_background()
+        self._update_button_rects()
+        self._notice_message(f"Theme: {ui_theme.theme_label(self.theme_id)}")
+
     def _toggle_mode(self) -> None:
         self.mode = "shell" if self.mode == "agent" else "agent"
         self.entry["mode"] = self.mode
@@ -1446,7 +1790,10 @@ class DeepSeekWorkspace:
                 "  /model [id] switch or show DeepSeek model (deepseek-flash, deepseek-v4-pro)\n"
                 "  /reasoning [off|low|high|max]  show or set workspace reasoning\n"
                 "  /confirm [once|every]  set code-change confirmation mode\n"
-                "  /workspace  open workspace picker\n"
+                "  /theme [default|black|light|comfort]  set color theme\n"
+                "  /workspace, /files  open workspace picker and file browser\n"
+                "  Ctrl+C      cancel a running agent request or shell command\n"
+                "              (copies prompt/last reply when idle)\n"
                 "  Esc         exit workspace\n"
                 "AGENT mode can use read-only tools directly; file edits and shell commands "
                 "require confirmation. Tip: prefix a prompt with ! to run a shell command."
@@ -1523,7 +1870,29 @@ class DeepSeekWorkspace:
                 f"Confirm: {appconfig.WORKSPACE_CONFIRM_LABELS.get(self.confirm_mode, self.confirm_mode)}"
             )
             return True
-        if cmd == "/workspace":
+        if cmd == "/theme":
+            if arg:
+                value = arg.strip().lower()
+                if value not in ui_theme.THEME_IDS:
+                    self._add_message(
+                        "error",
+                        f"Unknown theme: {arg} (use default, black, light, comfort)",
+                    )
+                    return True
+                self.theme_id = value
+                apply_theme(self.theme_id)
+                cfg = appconfig.load_config()
+                cfg["deepseek_theme"] = self.theme_id
+                appconfig.save_config(cfg)
+                self.bg = self._build_background()
+                self._update_button_rects()
+                self._notice_message(
+                    f"Theme: {ui_theme.theme_label(self.theme_id)}"
+                )
+            else:
+                self._cycle_theme()
+            return True
+        if cmd in ("/workspace", "/files"):
             self._open_picker()
             return True
         return False
@@ -1611,6 +1980,8 @@ class DeepSeekWorkspace:
             if event.key == pygame.K_c and (mod & pygame.KMOD_CTRL):
                 if self._shell_running:
                     self._cancel_shell(wait=False)
+                elif self.busy or self._tool_running or self._confirm is not None:
+                    self._cancel_agent()
                 else:
                     self._copy_current_text()
                 return False
@@ -1702,6 +2073,9 @@ class DeepSeekWorkspace:
                 if self.reasoning_rect.collidepoint(event.pos):
                     self._cycle_reasoning()
                     return False
+                if self.theme_rect.collidepoint(event.pos):
+                    self._cycle_theme()
+                    return False
                 if (
                     self.transcript_top <= event.pos[1] <= self.transcript_bottom
                     and self.margin_x <= event.pos[0] <= self.width - self.margin_x
@@ -1727,6 +2101,7 @@ class DeepSeekWorkspace:
         if tool_item is not None:
             self._tool_running = False
             self._tool_running_name = ""
+            self._tool_cancel_event = None
             call_id, name, content = tool_item
             self._append_tool_result(call_id, name, content)
             self._pending_tool_index += 1
@@ -1744,7 +2119,7 @@ class DeepSeekWorkspace:
     # --- drawing helpers ---
     def _draw_button(self, surface, rect: pygame.Rect, label: str) -> None:
         radius = max(5, int(8 * self.scale))
-        pygame.draw.rect(surface, (18, 26, 48), rect, border_radius=radius)
+        pygame.draw.rect(surface, BTN_BG, rect, border_radius=radius)
         pygame.draw.rect(
             surface, LINE, rect, max(1, int(1 * self.scale)), border_radius=radius
         )
@@ -1779,10 +2154,9 @@ class DeepSeekWorkspace:
         self._draw_button(
             surface,
             self.reasoning_rect,
-            f"REASONING: {DEEPSEEK_THINKING_LABELS.get(self.thinking, 'Off').upper()}",
+            f"REASON: {DEEPSEEK_THINKING_LABELS.get(self.thinking, 'Off').upper()}",
         )
-
-        # Row 2: workspace path + context usage.
+        # Row 2: workspace path, theme selector, context usage.
         model = get_model(self.model_id)
         context_tokens = int(self.entry.get("context_tokens", 0) or 0)
         context_window = int(model.get("context_window", 1_000_000))
@@ -1794,21 +2168,27 @@ class DeepSeekWorkspace:
         )
         if self.mono_small is not None:
             ctx_surf = self.mono_small.render(ctx_text, True, DIM)
+            ctx_y = self.row2_y + (self.row2_h - ctx_surf.get_height()) // 2
             surface.blit(
                 ctx_surf,
                 (
                     self.width - self.margin_x - ctx_surf.get_width(),
-                    self.row2_y,
+                    ctx_y,
                 ),
             )
         if self.path_font is not None:
-            ctx_w = ctx_surf.get_width() if self.mono_small is not None else 100
-            max_w = self.width - self.margin_x * 2 - ctx_w - 16
+            max_w = max(40, self.theme_rect.x - max(8, int(12 * self.scale)) - self.margin_x)
             path_text = self._truncate(
                 self._display_path(self.workspace), self.path_font, max_w
             )
             rendered = self.path_font.render(path_text, True, TEXT)
-            surface.blit(rendered, (self.margin_x, self.row2_y))
+            path_y = self.row2_y + (self.row2_h - rendered.get_height()) // 2
+            surface.blit(rendered, (self.margin_x, path_y))
+        self._draw_button(
+            surface,
+            self.theme_rect,
+            f"THEME: {ui_theme.theme_label(self.theme_id).upper()}",
+        )
 
         pygame.draw.rect(
             surface,
@@ -1823,25 +2203,25 @@ class DeepSeekWorkspace:
 
     def _block_style(self, role: str):
         if role == "user":
-            return "›", ACCENT, (244, 247, 255)
+            return "›", ACCENT, USER_TEXT
         if role == "assistant" or role == "streaming":
-            return "◆", ACCENT, (246, 249, 255)
+            return "◆", ACCENT, ASSISTANT_TEXT
         if role == "narration":
             return "◆", DIM, NARRATION_TEXT
         if role == "shell":
-            return "$", GOLD, (248, 240, 214)
+            return "$", GOLD, SHELL_CMD_TEXT
         if role == "output":
             return " ", DIM, OUTPUT_TEXT
         if role == "error":
             return "!", ERROR_TEXT, ERROR_TEXT
         if role == "tool_call":
-            return "→", GOLD, (206, 224, 240)
+            return "→", GOLD, TOOL_CALL_TEXT
         if role == "tool":
             return "←", DIM, OUTPUT_TEXT
         if role == "working":
             return " ", ACCENT, DIM
         if role == "done":
-            return "✓", (126, 220, 160), (150, 196, 166)
+            return "✓", DONE_FG, DONE_TEXT
         return "·", DIM, DIM
 
     def _tool_display_content(self, content: str) -> str:
@@ -1967,7 +2347,7 @@ class DeepSeekWorkspace:
                         else:
                             summary = workspace_tools.summarize_tool_call(name, args)
                         lines = [summary]
-                        line_styles = [{"fg": (206, 224, 240)}]
+                        line_styles = [{"fg": TOOL_CALL_TEXT}]
                         result_msg = tool_results.get(str(call.get("id", "")))
                         result_content = (
                             result_msg.get("content", "")
@@ -2083,8 +2463,8 @@ class DeepSeekWorkspace:
                     "lines": [self._agent_done_text],
                     "role": "done",
                     "gutter": "✓",
-                    "gutter_color": (126, 220, 160),
-                    "text_color": (150, 196, 166),
+                    "gutter_color": DONE_FG,
+                    "text_color": DONE_TEXT,
                 }
             )
         return blocks
@@ -2096,7 +2476,7 @@ class DeepSeekWorkspace:
             "Workspace ready.",
             "Type a prompt for DeepSeek, or click MODE to switch to SHELL and run commands.",
             "Use WORKSPACE (or /workspace) to choose another folder.",
-            "↑/↓ history · PgUp/PgDn scroll · Enter send · Esc exit",
+            "↑/↓ history · PgUp/PgDn scroll · Enter send · Ctrl+C stop · Esc exit",
         ]
         lines: list[str] = []
         max_cols = max(20, (self.width - self.margin_x * 2) // self.char_w)
@@ -2216,7 +2596,7 @@ class DeepSeekWorkspace:
                                     )
                                     pygame.draw.rect(
                                         surface,
-                                        (40, 86, 140) if line_bg is not None else (28, 70, 120),
+                                        SELECTION_PANEL_BG if line_bg is not None else SELECTION_BG,
                                         highlight,
                                     )
                         if i == 0 and gutter != " ":
@@ -2250,7 +2630,7 @@ class DeepSeekWorkspace:
             track_w = max(4, int(5 * self.scale))
             track_x = self.width - self.margin_x + max(4, int(8 * self.scale))
             track_rect = pygame.Rect(track_x, self.transcript_top, track_w, view_h)
-            pygame.draw.rect(surface, (20, 28, 49), track_rect, border_radius=track_w // 2)
+            pygame.draw.rect(surface, SCROLL_TRACK, track_rect, border_radius=track_w // 2)
             thumb_h = max(24, int(view_h * view_h / total_h))
             thumb_h = min(view_h, thumb_h)
             travel = max(1, view_h - thumb_h)
@@ -2329,7 +2709,7 @@ class DeepSeekWorkspace:
         now = datetime.now(timezone.utc)
         off_peak = not is_deepseek_peak(now, self.holidays)
         phase = "OFF-PEAK 50% OFF" if off_peak else "PEAK"
-        phase_color = ACCENT if off_peak else (255, 70, 70)
+        phase_color = ACCENT if off_peak else PEAK_COLOR
         if self._notice and time.monotonic() < self._notice_until:
             phase_text = self._notice
             phase_color = GOLD
@@ -2343,6 +2723,8 @@ class DeepSeekWorkspace:
         # not overlap the header buttons (the global overlay is skipped here).
         gap = max(8, int(10 * self.scale))
         left_footer_right = self.margin_x + rendered.get_width() + gap
+        inline_radius = max(
+            2, min(self.dot_radius, max(2, self.status_h // 2 - 1)))
         draw_indicator_line(
             surface,
             phase_x - gap,
@@ -2350,17 +2732,20 @@ class DeepSeekWorkspace:
             self.mono_small,
             show_dot=self.show_dot,
             clock_mode=self.clock_mode,
-            dot_radius=self.dot_radius,
+            dot_radius=inline_radius,
             holidays=self.holidays,
             now=now,
             min_x=left_footer_right,
             gap=gap,
             badge=False,
+            off_peak_color=ACCENT,
+            peak_color=PEAK_COLOR,
+            halo_color=BG_TOP,
         )
 
     def _draw_picker(self, surface) -> None:
         dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
-        dim.fill((2, 4, 10, 190))
+        dim.fill(OVERLAY_DIM)
         surface.blit(dim, (0, 0))
         margin_y = max(16, int(self.height * 0.06))
         panel = pygame.Rect(
@@ -2376,7 +2761,7 @@ class DeepSeekWorkspace:
             surface, LINE, panel, max(1, int(2 * self.scale)), border_radius=radius
         )
 
-        title = self.title_font.render("SELECT WORKSPACE", True, ACCENT) if self.title_font else None
+        title = self.title_font.render("WORKSPACE BROWSER", True, ACCENT) if self.title_font else None
         y = panel.y + max(10, int(12 * self.scale))
         if title is not None:
             surface.blit(title, (panel.x + self.pad_x * 2, y))
@@ -2389,24 +2774,33 @@ class DeepSeekWorkspace:
             panel.width - self.pad_x * 4,
             max(28, int(self.unit * 0.060)),
         )
+        new_folder_mode = self.picker_mode == "new_folder"
+        field_accent = GOLD if new_folder_mode else ACCENT
         pygame.draw.rect(surface, INPUT_BG, path_rect, border_radius=6)
         pygame.draw.rect(
-            surface, ACCENT, path_rect, max(1, int(2 * self.scale)), border_radius=6
+            surface, field_accent, path_rect, max(1, int(2 * self.scale)), border_radius=6
         )
         if self.picker_font is not None:
-            prefix = "Path: "
-            prefix_surf = self.picker_font.render(prefix, True, ACCENT)
+            prefix = "New folder: " if new_folder_mode else "Path: "
+            prefix_surf = self.picker_font.render(prefix, True, field_accent)
             text_y = path_rect.centery - self.picker_font.get_height() // 2
             surface.blit(prefix_surf, (path_rect.x + self.pad_x, text_y))
             text_x = path_rect.x + self.pad_x + prefix_surf.get_width()
             available = path_rect.right - self.pad_x - text_x - 4
-            if self.picker_path_text:
-                shown = self.picker_path_text
+            field_value = (
+                self.picker_new_name if new_folder_mode else self.picker_path_text
+            )
+            if field_value:
+                shown = field_value
                 while shown and self.picker_font.size(shown)[0] > available:
                     shown = shown[1:]
                 color = TEXT
             else:
-                shown = "type a folder path, or pick from the list below..."
+                shown = (
+                    "type folder name, Enter to create..."
+                    if new_folder_mode
+                    else "type a folder path, or pick from the list below..."
+                )
                 color = DIM
             surface.blit(self.picker_font.render(shown, True, color), (text_x, text_y))
             if int(self.time * 2) % 2 == 0:
@@ -2422,7 +2816,8 @@ class DeepSeekWorkspace:
                     ),
                 )
         if self.picker_message and self.mono_small is not None:
-            msg_surf = self.mono_small.render(self.picker_message, True, ERROR_TEXT)
+            msg_color = GOLD if self.picker_message.startswith("Created") else ERROR_TEXT
+            msg_surf = self.mono_small.render(self.picker_message, True, msg_color)
             surface.blit(
                 msg_surf,
                 (
@@ -2436,7 +2831,14 @@ class DeepSeekWorkspace:
 
         footer_h = 18
         if self.mono_small is not None:
-            footer_text = "Type path + Enter · ↑/↓ or wheel select · Enter choose · Esc cancel"
+            if new_folder_mode:
+                footer_text = (
+                    "Type folder name + Enter: create · Esc: cancel new folder"
+                )
+            else:
+                footer_text = (
+                    "Type path + Enter · ↑/↓ select · Enter open/use/insert · Ctrl+N new folder · Esc close"
+                )
             footer_surf = self.mono_small.render(footer_text, True, DIM)
             footer_h = footer_surf.get_height() + max(4, int(6 * self.scale))
             surface.blit(
@@ -2487,11 +2889,14 @@ class DeepSeekWorkspace:
             if row_font is not None:
                 label = entry.get("label", "")
                 label = self._truncate(label, row_font, row_rect.width - self.pad_x * 2)
+                kind = entry.get("kind")
                 color = TEXT
-                if entry.get("kind") == "recent":
+                if kind in ("recent", "new_folder"):
                     color = GOLD
-                elif entry.get("kind") == "use":
+                elif kind == "use":
                     color = ACCENT
+                elif kind == "file":
+                    color = OUTPUT_TEXT
                 rendered = row_font.render(label, True, color)
                 surface.blit(
                     rendered,
@@ -2502,7 +2907,7 @@ class DeepSeekWorkspace:
                 )
             self._picker_rows.append((row_rect, index))
         if not entries and self.mono is not None:
-            rendered = self.mono.render("No folders found.", True, DIM)
+            rendered = self.mono.render("No files or folders found.", True, DIM)
             surface.blit(
                 rendered,
                 rendered.get_rect(
@@ -2527,7 +2932,7 @@ class DeepSeekWorkspace:
         if confirm is None:
             return
         dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
-        dim.fill((2, 4, 10, 195))
+        dim.fill(OVERLAY_DIM)
         surface.blit(dim, (0, 0))
 
         margin_x = max(16, int(self.width * 0.06))
@@ -2587,7 +2992,7 @@ class DeepSeekWorkspace:
                 if stripped.startswith("- "):
                     color = ERROR_TEXT
                 elif stripped.startswith("+ "):
-                    color = (126, 246, 164)
+                    color = DIFF_ADD_FG
                 rendered = self.mono.render(line, True, color)
                 surface.blit(rendered, (x, y))
                 y += self.line_h
@@ -2622,7 +3027,7 @@ class DeepSeekWorkspace:
         btn_radius = max(5, int(8 * self.scale))
         pygame.draw.rect(surface, ACCENT, allow_rect, border_radius=btn_radius)
         pygame.draw.rect(
-            surface, (46, 24, 32), deny_rect, border_radius=btn_radius
+            surface, DENY_BG, deny_rect, border_radius=btn_radius
         )
         pygame.draw.rect(
             surface,
@@ -2632,7 +3037,7 @@ class DeepSeekWorkspace:
             border_radius=btn_radius,
         )
         if button_font is not None:
-            allow_text = button_font.render(allow_label, True, (4, 10, 20))
+            allow_text = button_font.render(allow_label, True, ACCENT_FG)
             surface.blit(allow_text, allow_text.get_rect(center=allow_rect.center))
             deny_text = button_font.render(deny_label, True, ERROR_TEXT)
             surface.blit(deny_text, deny_text.get_rect(center=deny_rect.center))

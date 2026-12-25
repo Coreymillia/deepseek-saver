@@ -19,6 +19,7 @@ import pygame
 
 import chat_sessions
 import config as appconfig
+import ui_theme
 from deepseek_chat import (
     GREETING_PROMPT,
     GreetingResult,
@@ -33,7 +34,7 @@ from deepseek_models import (
     get_model,
     normalize_usage,
 )
-from overlay import is_deepseek_peak
+from overlay import draw_indicator_line, is_deepseek_peak
 
 ACCENT = (0, 191, 255)
 TEXT = (236, 242, 255)
@@ -48,6 +49,56 @@ ERROR_BG = (64, 24, 34)
 ERROR_BORDER = (162, 62, 84)
 ERROR_TEXT = (255, 186, 196)
 GOLD = (255, 214, 110)
+BG_TOP = (10, 16, 34)
+BG_BOTTOM = (3, 5, 14)
+BTN_BG = (18, 26, 48)
+BTN_ACCENT_BG = (14, 34, 58)
+CHIP_BG = (14, 22, 44)
+CHIP_BORDER = (40, 56, 92)
+SCROLL_TRACK = (20, 28, 49)
+BTN_DISABLED_BG = (24, 34, 54)
+ACCENT_FG = (4, 10, 20)
+PANEL_BG = (12, 18, 36)
+ROW_BG = (20, 27, 50)
+ROW_SELECTED = (20, 42, 68)
+OVERLAY_DIM = (2, 4, 10, 190)
+PEAK_COLOR = (255, 70, 70)
+
+
+def apply_theme(theme_id: str) -> None:
+    global ACCENT, TEXT, DIM, LINE, INPUT_BG, USER_BG, USER_BORDER
+    global ASSIST_BG, ASSIST_BORDER, ERROR_BG, ERROR_BORDER, ERROR_TEXT, GOLD
+    global BG_TOP, BG_BOTTOM, BTN_BG, BTN_ACCENT_BG, CHIP_BG, CHIP_BORDER
+    global SCROLL_TRACK, BTN_DISABLED_BG, ACCENT_FG, PANEL_BG, ROW_BG
+    global ROW_SELECTED, OVERLAY_DIM, PEAK_COLOR
+    theme = ui_theme.get_theme(theme_id)
+    ACCENT = theme["accent"]
+    TEXT = theme["text"]
+    DIM = theme["dim"]
+    LINE = theme["line"]
+    INPUT_BG = theme["input_bg"]
+    USER_BG = theme["user_bg"]
+    USER_BORDER = theme["user_border"]
+    ASSIST_BG = theme["assist_bg"]
+    ASSIST_BORDER = theme["assist_border"]
+    ERROR_BG = theme["error_bg"]
+    ERROR_BORDER = theme["error_border"]
+    ERROR_TEXT = theme["error_text"]
+    GOLD = theme["gold"]
+    BG_TOP = theme["bg_top"]
+    BG_BOTTOM = theme["bg_bottom"]
+    BTN_BG = theme["button_bg"]
+    BTN_ACCENT_BG = theme["button_accent_bg"]
+    CHIP_BG = theme["chip_bg"]
+    CHIP_BORDER = theme["chip_border"]
+    SCROLL_TRACK = theme["scroll_track"]
+    BTN_DISABLED_BG = theme["button_disabled_bg"]
+    ACCENT_FG = theme["accent_fg"]
+    PANEL_BG = theme["panel_bg"]
+    ROW_BG = theme["row_bg"]
+    ROW_SELECTED = theme["row_selected"]
+    OVERLAY_DIM = theme["overlay_dim"]
+    PEAK_COLOR = theme["peak_color"]
 
 
 class DeepSeekChat:
@@ -58,6 +109,8 @@ class DeepSeekChat:
     MAX_INPUT_LEN = 300
     MIN_WPM_CHARS = 10
     PAUSE_SECONDS = 2.0
+    SESSIONS_PATH = appconfig.DEEPSEEK_CHAT_SESSIONS_PATH
+    handles_own_overlay = True
 
     def __init__(self, width: int, height: int) -> None:
         self.width = width
@@ -66,10 +119,18 @@ class DeepSeekChat:
         self.scale = max(0.5, self.unit / 480.0)
 
         cfg = appconfig.load_config()
-        self.persona = get_persona(cfg.get("deepseek_persona", "neutral"))
+        self.cfg = cfg
+        self.sessions_path = self.SESSIONS_PATH
+        self.persona = self._load_identity(cfg)
         self.api_key = cfg.get("deepseek_api_key", "")
         self.thinking = cfg.get("deepseek_thinking", "off")
         self.holidays = set(cfg.get("deepseek_holidays", []))
+        self.theme_id = ui_theme.normalize_theme(cfg.get("deepseek_theme"))
+        apply_theme(self.theme_id)
+        self.show_dot = bool(cfg.get("deepseek_dot", False))
+        clock_mode = cfg.get("deepseek_clock", "off")
+        self.clock_mode = clock_mode if clock_mode in ("off", "24h", "12h") else "off"
+        self.dot_radius = max(1, int(cfg.get("deepseek_dot_size", 4)))
         self._request_system_prompt = self.persona.get("prompt", "")
         self._request_history: list[dict] = []
         self._request_off_peak = False
@@ -110,7 +171,11 @@ class DeepSeekChat:
         self.line_h = int(
             (self.msg_font.get_linesize() if self.msg_font else 20) * 1.18
         )
-        self.max_bubble_text_w = max(120, int(self.width * 0.64) - self.pad_x * 2)
+        # Bubbles can use the full chat area (about 90% of screen width,
+        # leaving the 5% side margins on both sides).
+        self.max_bubble_text_w = max(
+            120, self.width - margin_x * 2 - self.pad_x * 2
+        )
 
         top = max(12, int(self.height * 0.04))
         self.header_top = top
@@ -147,6 +212,10 @@ class DeepSeekChat:
         self.sessions_rect = pygame.Rect(
             self.new_rect.x - btn_gap - sessions_w, button_y, sessions_w, button_h
         )
+        self.button_y = button_y
+        self.button_h = button_h
+        self.theme_rect = pygame.Rect(0, 0, 0, 0)
+        self._layout_theme_button()
 
         input_h = max(38, int(self.unit * 0.105))
         bottom = self.height - max(12, int(self.height * 0.04))
@@ -184,7 +253,7 @@ class DeepSeekChat:
         self._session_visible_rows = 5
 
         # Load the persistent active session (or create one).
-        self.store = chat_sessions.load_store()
+        self.store = chat_sessions.load_store(self.sessions_path)
         active = None
         active_id = self.store.get("active_id")
         if active_id:
@@ -194,25 +263,78 @@ class DeepSeekChat:
                     break
         if active is None:
             active = chat_sessions.create_session(
-                self.store, self.persona.get("id", "")
+                self.store, self.persona.get("id", ""), path=self.sessions_path
             )
         self.session = active
+        self._sync_identity_from_session(active)
         for msg in self.session.get("messages", []):
             if (
                 msg.get("role") in ("user", "assistant")
                 and isinstance(msg.get("content"), str)
                 and msg.get("content")
             ):
-                self._add_message(msg["role"], msg["content"], persist=False)
+                self._add_message(
+                    msg["role"],
+                    msg["content"],
+                    persist=False,
+                    hidden=bool(msg.get("hidden")),
+                )
         self.scroll_offset = float(self._max_scroll())
 
         if self.api_key and not self.messages:
-            self._start_request(
-                "greeting",
-                lambda: request_greeting(
-                    self.api_key, self.persona, thinking=self.thinking
-                ),
-            )
+            self._start_initial_turn()
+
+    # --- identity / initial turn hooks (overridden by adventure mode) ---
+    def _load_identity(self, cfg: dict) -> dict:
+        return get_persona(cfg.get("deepseek_persona", "neutral"))
+
+    def _sync_identity_from_session(self, session: dict) -> None:
+        pass
+
+    def _start_initial_turn(self) -> None:
+        self._start_request(
+            "greeting",
+            lambda: request_greeting(
+                self.api_key, self.persona, thinking=self.thinking
+            ),
+        )
+
+    def _layout_theme_button(self) -> None:
+        pad = max(7, int(9 * self.scale))
+        gap = max(6, int(8 * self.scale))
+        label = f"THEME: {ui_theme.theme_label(self.theme_id).upper()}"
+        width = max(
+            64,
+            (self.button_font.size(label)[0] if self.button_font else 80)
+            + pad * 2,
+        )
+        self.theme_rect = pygame.Rect(
+            self.sessions_rect.x - gap - width,
+            self.button_y,
+            width,
+            self.button_h,
+        )
+
+    def _relayout_extra_buttons(self) -> None:
+        pass
+
+    def _leftmost_header_button_x(self) -> int:
+        return self.theme_rect.x
+
+    def _cycle_theme(self) -> None:
+        ids = list(ui_theme.THEME_IDS)
+        if self.theme_id in ids:
+            index = (ids.index(self.theme_id) + 1) % len(ids)
+        else:
+            index = 0
+        self.theme_id = ids[index]
+        apply_theme(self.theme_id)
+        cfg = appconfig.load_config()
+        cfg["deepseek_theme"] = self.theme_id
+        appconfig.save_config(cfg)
+        self.bg = self._build_background()
+        self._layout_theme_button()
+        self._relayout_extra_buttons()
 
     # --- typing stats ---
     @staticmethod
@@ -332,8 +454,8 @@ class DeepSeekChat:
     # --- setup / request ---
     def _build_background(self) -> pygame.Surface:
         bg = pygame.Surface((self.width, self.height))
-        top = (10, 16, 34)
-        bottom = (3, 5, 14)
+        top = BG_TOP
+        bottom = BG_BOTTOM
         bands = 40
         for band in range(bands):
             t = band / max(1, bands - 1)
@@ -400,16 +522,21 @@ class DeepSeekChat:
             msg.get("content", ""), self.msg_font, self.max_bubble_text_w
         ) or [""]
 
-    def _add_message(self, role: str, content: str, persist: bool = True) -> dict:
+    def _add_message(
+        self, role: str, content: str, persist: bool = True, hidden: bool = False
+    ) -> dict:
         msg = {"role": role, "content": content}
+        if hidden:
+            msg["hidden"] = True
         self._layout_message(msg)
         self.messages.append(msg)
         if persist and role in ("user", "assistant") and self.session is not None:
-            self.session.setdefault("messages", []).append(
-                {"role": role, "content": content}
-            )
+            entry_msg = {"role": role, "content": content}
+            if hidden:
+                entry_msg["hidden"] = True
+            self.session.setdefault("messages", []).append(entry_msg)
             self.session["updated"] = time.time()
-            chat_sessions.save_store(self.store)
+            chat_sessions.save_store(self.store, self.sessions_path)
         return msg
 
     def _reset_stream_state(self) -> None:
@@ -431,7 +558,7 @@ class DeepSeekChat:
             self.session.setdefault("messages", []).append(msg)
             self._stream_session_msg = msg
         self.session["updated"] = time.time()
-        chat_sessions.save_store(self.store)
+        chat_sessions.save_store(self.store, self.sessions_path)
 
     def _flush_stream_partial(self) -> None:
         with self._lock:
@@ -573,7 +700,7 @@ class DeepSeekChat:
                 self.session["cost"] = cost
             self.session["context_tokens"] = tokens["total"]
             self.session["updated"] = time.time()
-            chat_sessions.save_store(self.store)
+            chat_sessions.save_store(self.store, self.sessions_path)
 
     def _finish_stream(self, result: GreetingResult) -> None:
         result_text = (result.reply or "").strip()
@@ -613,30 +740,28 @@ class DeepSeekChat:
         self._cancel_pending()
         self.overlay_open = False
         self.session = chat_sessions.create_session(
-            self.store, self.persona.get("id", "")
+            self.store, self.persona.get("id", ""), path=self.sessions_path
         )
         self.messages = []
         self.input_text = ""
         self._reset_typing_timer()
         self._reset_scroll(False)
         if self.api_key:
-            self._start_request(
-                "greeting",
-                lambda: request_greeting(
-                    self.api_key, self.persona, thinking=self.thinking
-                ),
-            )
+            self._start_initial_turn()
 
     def _resume_session(self, session_id: str) -> None:
         if self.session is not None and session_id == self.session.get("id"):
             self.overlay_open = False
             return
-        session = chat_sessions.set_active(self.store, session_id)
+        session = chat_sessions.set_active(
+            self.store, session_id, path=self.sessions_path
+        )
         if session is None:
             return
         self._cancel_pending()
         self.overlay_open = False
         self.session = session
+        self._sync_identity_from_session(session)
         self.messages = []
         for msg in session.get("messages", []):
             if (
@@ -644,17 +769,17 @@ class DeepSeekChat:
                 and isinstance(msg.get("content"), str)
                 and msg.get("content")
             ):
-                self._add_message(msg["role"], msg["content"], persist=False)
+                self._add_message(
+                    msg["role"],
+                    msg["content"],
+                    persist=False,
+                    hidden=bool(msg.get("hidden")),
+                )
         self.input_text = ""
         self._reset_typing_timer()
         self._reset_scroll(True)
         if self.api_key and not self.messages:
-            self._start_request(
-                "greeting",
-                lambda: request_greeting(
-                    self.api_key, self.persona, thinking=self.thinking
-                ),
-            )
+            self._start_initial_turn()
 
     def _submit(self) -> None:
         text = self.input_text.strip()
@@ -866,6 +991,9 @@ class DeepSeekChat:
                 if self.sessions_rect.collidepoint(event.pos):
                     self._open_sessions()
                     return False
+                if self.theme_rect.collidepoint(event.pos):
+                    self._cycle_theme()
+                    return False
                 if self.send_rect.collidepoint(event.pos):
                     self._submit()
         return False
@@ -951,7 +1079,7 @@ class DeepSeekChat:
         self, surface, rect: pygame.Rect, label: str, accent: bool = False
     ) -> None:
         radius = max(5, int(8 * self.scale))
-        bg = (14, 34, 58) if accent else (18, 26, 48)
+        bg = BTN_ACCENT_BG if accent else BTN_BG
         border = ACCENT if accent else LINE
         fg = ACCENT if accent else TEXT
         pygame.draw.rect(surface, bg, rect, border_radius=radius)
@@ -978,10 +1106,10 @@ class DeepSeekChat:
         w = pad * 2 + label_w + gap + value_w
         rect = pygame.Rect(int(x), int(y), int(w), int(h))
         radius = max(5, int(8 * self.scale))
-        pygame.draw.rect(surface, (14, 22, 44), rect, border_radius=radius)
+        pygame.draw.rect(surface, CHIP_BG, rect, border_radius=radius)
         pygame.draw.rect(
             surface,
-            (40, 56, 92),
+            CHIP_BORDER,
             rect,
             max(1, int(1 * self.scale)),
             border_radius=radius,
@@ -1003,11 +1131,45 @@ class DeepSeekChat:
 
     def _draw_header(self, surface) -> None:
         name = self.persona["name"].upper()
+        name_width = 0
         if self.header_font is not None:
             rendered = self.header_font.render(name, True, ACCENT)
+            name_width = rendered.get_width()
             surface.blit(rendered, (self.margin_x, self.header_top))
         self._draw_header_button(surface, self.new_rect, "NEW", accent=True)
         self._draw_header_button(surface, self.sessions_rect, "SESSIONS")
+        self._draw_header_button(
+            surface,
+            self.theme_rect,
+            f"THEME: {ui_theme.theme_label(self.theme_id).upper()}",
+        )
+        if (self.show_dot or self.clock_mode != "off") and (
+            self.token_font is not None or self.hint_font is not None
+        ):
+            gap = max(8, int(10 * self.scale))
+            min_x = self.margin_x + name_width + gap
+            right_x = self._leftmost_header_button_x() - gap
+            if right_x > min_x:
+                inline_radius = max(
+                    2, min(self.dot_radius, max(2, self.header_h // 2 - 2))
+                )
+                draw_indicator_line(
+                    surface,
+                    right_x,
+                    self.header_top + self.header_h // 2,
+                    self.token_font or self.hint_font,
+                    show_dot=self.show_dot,
+                    clock_mode=self.clock_mode,
+                    dot_radius=inline_radius,
+                    holidays=self.holidays,
+                    now=datetime.now(timezone.utc),
+                    min_x=min_x,
+                    gap=gap,
+                    badge=False,
+                    off_peak_color=ACCENT,
+                    peak_color=PEAK_COLOR,
+                    halo_color=BG_TOP,
+                )
 
         x = self.margin_x
         daily_text = (
@@ -1131,6 +1293,8 @@ class DeepSeekChat:
     def _build_blocks(self) -> list[dict]:
         blocks: list[dict] = []
         for msg in self.messages:
+            if msg.get("hidden"):
+                continue
             bubble_w, bubble_h, lines, role = self._message_block(msg)
             blocks.append(
                 {
@@ -1241,7 +1405,7 @@ class DeepSeekChat:
             track_w = max(4, int(5 * self.scale))
             track_x = self.width - self.margin_x + max(4, int(8 * self.scale))
             track_rect = pygame.Rect(track_x, self.chat_top, track_w, view_h)
-            pygame.draw.rect(surface, (20, 28, 49), track_rect, border_radius=track_w // 2)
+            pygame.draw.rect(surface, SCROLL_TRACK, track_rect, border_radius=track_w // 2)
             thumb_h = max(24, int(view_h * view_h / total_h))
             thumb_h = min(view_h, thumb_h)
             travel = max(1, view_h - thumb_h)
@@ -1303,9 +1467,9 @@ class DeepSeekChat:
             and self.state != "unconfigured"
         )
         if can_send:
-            bg, fg = ACCENT, (4, 10, 20)
+            bg, fg = ACCENT, ACCENT_FG
         else:
-            bg, fg = (24, 34, 54), DIM
+            bg, fg = BTN_DISABLED_BG, DIM
         pygame.draw.rect(surface, bg, self.send_rect, border_radius=radius)
         if self.button_font is not None:
             label = self.button_font.render("SEND", True, fg)
@@ -1314,7 +1478,7 @@ class DeepSeekChat:
 
     def _draw_sessions_overlay(self, surface) -> None:
         dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
-        dim.fill((2, 4, 10, 185))
+        dim.fill(OVERLAY_DIM)
         surface.blit(dim, (0, 0))
 
         margin_y = max(18, int(self.height * 0.08))
@@ -1326,7 +1490,7 @@ class DeepSeekChat:
         )
         self._overlay_panel = panel
         radius = max(8, int(14 * self.scale))
-        pygame.draw.rect(surface, (12, 18, 36), panel, border_radius=radius)
+        pygame.draw.rect(surface, PANEL_BG, panel, border_radius=radius)
         pygame.draw.rect(
             surface, LINE, panel, max(1, int(2 * self.scale)), border_radius=radius
         )
@@ -1382,7 +1546,7 @@ class DeepSeekChat:
                 row_h - max(4, int(5 * self.scale)),
             )
             active = session.get("id") == self.session.get("id")
-            row_bg = (20, 42, 68) if active else (20, 27, 50)
+            row_bg = ROW_SELECTED if active else ROW_BG
             row_border = ACCENT if active else LINE
             pygame.draw.rect(surface, row_bg, row_rect, border_radius=row_radius)
             pygame.draw.rect(
