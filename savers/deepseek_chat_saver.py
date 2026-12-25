@@ -1213,6 +1213,18 @@ class DeepSeekChat:
             )
         return rect.right
 
+    def _provider_indicator_text(self, compact: bool = False) -> str:
+        provider = self.provider_name.upper()
+        if compact:
+            return provider
+        if self.provider == "groq":
+            model = get_groq_model(self.model)
+            model_label = str(model.get("short") or model.get("name") or self.model)
+        else:
+            model = get_model(self.model)
+            model_label = str(model.get("short") or "FLASH")
+        return f"{provider} · {model_label.upper()}"
+
     def _draw_header(self, surface) -> None:
         name = self.persona["name"].upper()
         name_width = 0
@@ -1343,17 +1355,53 @@ class DeepSeekChat:
                 f"{format_tokens(context_window)} ({pct_text})"
             )
             ctx_surf = self.token_font.render(ctx_text, True, DIM)
+            ctx_x = None
             if (
                 self.width - self.margin_x - ctx_surf.get_width()
                 > self.margin_x + usage_surf.get_width() + 12
             ):
-                surface.blit(
-                    ctx_surf,
-                    (
-                        self.width - self.margin_x - ctx_surf.get_width(),
-                        self.usage_top,
-                    ),
-                )
+                ctx_x = self.width - self.margin_x - ctx_surf.get_width()
+                surface.blit(ctx_surf, (ctx_x, self.usage_top))
+
+            gap_pad = max(8, int(10 * self.scale))
+            available_left = self.margin_x + usage_surf.get_width() + gap_pad
+            available_right = (
+                ctx_x - gap_pad
+                if ctx_x is not None
+                else self.width - self.margin_x
+            )
+            if available_right > available_left:
+                badge_pad = max(5, int(7 * self.scale))
+                badge_h = max(14, self.usage_h + 2)
+                badge_radius = max(4, int(6 * self.scale))
+                for candidate in (
+                    self._provider_indicator_text(False),
+                    self._provider_indicator_text(True),
+                ):
+                    rendered_badge = self.token_font.render(candidate, True, ACCENT)
+                    badge_w = rendered_badge.get_width() + badge_pad * 2
+                    if badge_w > available_right - available_left:
+                        continue
+                    badge_rect = pygame.Rect(0, 0, badge_w, badge_h)
+                    badge_rect.center = (
+                        (available_left + available_right) // 2,
+                        self.usage_top + self.usage_h // 2,
+                    )
+                    pygame.draw.rect(
+                        surface, CHIP_BG, badge_rect, border_radius=badge_radius
+                    )
+                    pygame.draw.rect(
+                        surface,
+                        CHIP_BORDER,
+                        badge_rect,
+                        max(1, int(1 * self.scale)),
+                        border_radius=badge_radius,
+                    )
+                    surface.blit(
+                        rendered_badge,
+                        rendered_badge.get_rect(center=badge_rect.center),
+                    )
+                    break
 
         pygame.draw.rect(
             surface,

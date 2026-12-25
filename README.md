@@ -346,6 +346,12 @@ The coding Workspace always remains on DeepSeek.
 - **Main settings toggle** — `system-screensaver settings` →
   **Chat provider: DeepSeek** / **Groq** (`chat_provider` in `config.json`).
   Press Enter or `←`/`→` on the main menu to switch.
+- **Preview from main menu** — the top-level settings screen includes
+  **Preview screensaver now**, which launches the currently selected
+  screensaver immediately without opening the Screensaver submenu.
+- **Provider badge** — DeepSeek Chat and DeepSeek Adventure show the active
+  provider and model in the header token row: `DEEPSEEK · FLASH` or
+  `GROQ · GPT-OSS 120B` / `GROQ · GPT-OSS 20B` / `GROQ · QWEN 3.8 27B`.
 - **Groq settings** — `system-screensaver settings` → **Groq**:
   - **Groq API key** — pasted with `Ctrl+V` or typed; stored in `config.json`
   - **Groq model** — choose with Enter or `←`/`→`:

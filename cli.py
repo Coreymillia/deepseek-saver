@@ -948,6 +948,21 @@ def interactive_settings() -> int:
                     if isinstance(result, str):
                         message = result
 
+        def preview_current_saver(stdscr, cfg):
+            curses.def_prog_mode()
+            curses.endwin()
+            try:
+                run_preview(cfg["screensaver"])
+            except Exception as exc:
+                message = f"Preview failed: {exc}"
+            else:
+                message = "Preview closed"
+            curses.reset_prog_mode()
+            curses.curs_set(0)
+            stdscr.keypad(True)
+            stdscr.clear()
+            return message
+
         # --- Screensaver category ---
         def screensaver_items(cfg):
             return [
@@ -1042,19 +1057,7 @@ def interactive_settings() -> int:
                     return "Run on boot enabled (also starts on next login)"
                 return "Run on boot disabled (current daemon still running)"
             elif action == "preview":
-                curses.def_prog_mode()
-                curses.endwin()
-                try:
-                    run_preview(cfg["screensaver"])
-                except Exception as exc:
-                    message = f"Preview failed: {exc}"
-                else:
-                    message = "Preview closed"
-                curses.reset_prog_mode()
-                curses.curs_set(0)
-                stdscr.keypad(True)
-                stdscr.clear()
-                return message
+                return preview_current_saver(stdscr, cfg)
             return None
 
         # --- DeepSeek category ---
@@ -1334,6 +1337,7 @@ def interactive_settings() -> int:
         def main_items(cfg):
             return [
                 (f"Screensaver — {SAVERS[cfg['screensaver']]['name']}", "cat_screensaver"),
+                ("Preview screensaver now", "preview"),
                 (f"Chat provider: {appconfig.chat_provider_label(cfg.get('chat_provider'))}", "chat_provider"),
                 ("DeepSeek", "cat_deepseek"),
                 ("Groq", "cat_groq"),
@@ -1355,6 +1359,8 @@ def interactive_settings() -> int:
             return None
 
         def main_enter(action, cfg):
+            if action == "preview":
+                return preview_current_saver(stdscr, cfg)
             if action == "chat_provider":
                 providers = list(appconfig.CHAT_PROVIDERS)
                 current = cfg.get("chat_provider", "deepseek")
