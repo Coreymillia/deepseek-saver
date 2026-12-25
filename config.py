@@ -48,6 +48,10 @@ DEEPSEEK_CHAT_STATS_PATH = STATE_DIR / "deepseek_chat_stats.json"
 DEEPSEEK_ADVENTURE_SESSIONS_PATH = STATE_DIR / "deepseek_adventure_sessions.json"
 GROQ_CHAT_SESSIONS_PATH = STATE_DIR / "groq_chat_sessions.json"
 GROQ_ADVENTURE_SESSIONS_PATH = STATE_DIR / "groq_adventure_sessions.json"
+ILLUSTRATED_ADVENTURE_SESSIONS_PATH = STATE_DIR / "illustrated_adventure_sessions.json"
+GROQ_ILLUSTRATED_ADVENTURE_SESSIONS_PATH = (
+    STATE_DIR / "groq_illustrated_adventure_sessions.json"
+)
 ADVENTURE_IMAGES_DIR = STATE_DIR / "adventure_images"
 DEEPSEEK_WORKSPACE_STATE_PATH = STATE_DIR / "deepseek_workspace.json"
 
@@ -200,7 +204,7 @@ def load_config() -> dict:
         "deepseek_adventure_preset", DEFAULT_ADVENTURE_PRESET
     )
     if adventure_preset not in ADVENTURE_PRESET_IDS:
-        adventure_preset = normalize_adventure_preset(adventure_preset)
+        adventure_preset = DEFAULT_ADVENTURE_PRESET
     cfg["deepseek_adventure_preset"] = adventure_preset
     cfg["deepseek_theme"] = normalize_theme(cfg.get("deepseek_theme", "default"))
     chatbot_saver = cfg.get("deepseek_chatbot_saver", "")

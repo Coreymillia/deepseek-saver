@@ -26,7 +26,7 @@ from savers import SAVERS  # noqa: E402
 from deepseek_models import MODEL_IDS, model_name  # noqa: E402
 from adventure_presets import (  # noqa: E402
     ADVENTURE_PRESET_IDS,
-    ADVENTURE_PRESETS,
+    TEXT_ADVENTURE_PRESETS,
     adventure_preset_name,
 )
 from ui_theme import THEME_IDS, theme_label  # noqa: E402
@@ -580,7 +580,7 @@ def interactive_settings() -> int:
             if len(names) > visible:
                 offset = max(0, min(selected - visible // 2, len(names) - visible))
             for row, index in enumerate(range(offset, min(len(names), offset + visible))):
-                preset = ADVENTURE_PRESETS[index]
+                preset = TEXT_ADVENTURE_PRESETS[index]
                 line = f" {preset['name']} — {preset['tagline']}"
                 attr = curses.A_REVERSE if index == selected else curses.A_NORMAL
                 try:

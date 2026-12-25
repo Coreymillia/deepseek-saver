@@ -9,8 +9,9 @@ import config as appconfig
 import ui_theme
 from meta_images import meta_model_name
 from adventure_presets import (
-    ADVENTURE_PRESETS,
+    ADVENTURE_PRESET_IDS,
     DEFAULT_ADVENTURE_PRESET,
+    TEXT_ADVENTURE_PRESETS,
     get_adventure_preset,
     normalize_adventure_preset,
 )
@@ -64,7 +65,10 @@ class DeepSeekAdventure(DeepSeekChat):
     def _sync_identity_from_session(self, session: dict) -> None:
         if not isinstance(session, dict):
             return
-        preset_id = normalize_adventure_preset(session.get("persona"))
+        raw_preset = session.get("persona")
+        preset_id = (
+            raw_preset if raw_preset in ADVENTURE_PRESET_IDS else DEFAULT_ADVENTURE_PRESET
+        )
         self._requested_preset = preset_id
         self.persona = self._preset_identity(preset_id)
 
@@ -175,7 +179,7 @@ class DeepSeekAdventure(DeepSeekChat):
         self._preset_selected = 0
         self._preset_scroll = 0
         self._preset_rows = []
-        for idx, preset in enumerate(ADVENTURE_PRESETS):
+        for idx, preset in enumerate(TEXT_ADVENTURE_PRESETS):
             if preset["id"] == self._requested_preset:
                 self._preset_selected = idx
                 break
@@ -202,7 +206,7 @@ class DeepSeekAdventure(DeepSeekChat):
         self._new_session()
 
     def _handle_preset_overlay_event(self, event) -> bool:
-        total = len(ADVENTURE_PRESETS)
+        total = len(TEXT_ADVENTURE_PRESETS)
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
                 self._close_preset_overlay()
@@ -227,7 +231,7 @@ class DeepSeekAdventure(DeepSeekChat):
                 return False
             if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
                 if 0 <= self._preset_selected < total:
-                    self._select_preset(ADVENTURE_PRESETS[self._preset_selected]["id"])
+                    self._select_preset(TEXT_ADVENTURE_PRESETS[self._preset_selected]["id"])
                 return False
             return False
 
@@ -245,7 +249,7 @@ class DeepSeekAdventure(DeepSeekChat):
                 if rect.collidepoint(event.pos):
                     if 0 <= index < total:
                         self._preset_selected = index
-                        self._select_preset(ADVENTURE_PRESETS[index]["id"])
+                        self._select_preset(TEXT_ADVENTURE_PRESETS[index]["id"])
                     return False
             if not self._preset_panel.collidepoint(event.pos):
                 self._close_preset_overlay()
@@ -314,7 +318,7 @@ class DeepSeekAdventure(DeepSeekChat):
         row_h = max(46, int(self.unit * 0.110))
         visible = max(1, (list_bottom - list_top) // row_h)
         self._preset_visible = visible
-        total = len(ADVENTURE_PRESETS)
+        total = len(TEXT_ADVENTURE_PRESETS)
         self._preset_selected = max(0, min(total - 1, self._preset_selected))
         max_scroll = max(0, total - visible)
         self._preset_scroll = max(0, min(max_scroll, self._preset_scroll))
@@ -324,7 +328,7 @@ class DeepSeekAdventure(DeepSeekChat):
             index = self._preset_scroll + i
             if index >= total:
                 break
-            preset = ADVENTURE_PRESETS[index]
+            preset = TEXT_ADVENTURE_PRESETS[index]
             row_rect = pygame.Rect(
                 panel.x + self.pad_x,
                 list_top + i * row_h,

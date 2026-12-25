@@ -204,6 +204,13 @@ SAVERS = {
         "class": "DeepSeekAdventure",
         "interactive": True,
     },
+    "illustrated_adventure": {
+        "name": "Illustrated Adventure",
+        "description": "Choose-your-own illustrated adventure with Meta-generated pictures (Esc to exit)",
+        "module": "illustrated_adventure",
+        "class": "IllustratedAdventure",
+        "interactive": True,
+    },
 }
 
 

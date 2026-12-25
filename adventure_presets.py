@@ -238,8 +238,16 @@ def split_illustrated_reply(reply: str, streaming: bool = False) -> tuple[str, s
     return visible_text, image_prompt
 
 
-ADVENTURE_PRESET_IDS = tuple(p["id"] for p in ADVENTURE_PRESETS)
+# Illustrated Adventure is its own screensaver mode, so DeepSeek Adventure's
+# preset picker only offers the text presets.
+TEXT_ADVENTURE_PRESETS = [
+    preset for preset in ADVENTURE_PRESETS
+    if preset["id"] != "illustrated-adventure"
+]
+ADVENTURE_PRESET_IDS = tuple(p["id"] for p in TEXT_ADVENTURE_PRESETS)
+ALL_ADVENTURE_PRESET_IDS = tuple(p["id"] for p in ADVENTURE_PRESETS)
 DEFAULT_ADVENTURE_PRESET = "brutal-survival"
+ILLUSTRATED_ADVENTURE_PRESET_ID = "illustrated-adventure"
 
 
 def get_adventure_preset(preset_id: str) -> dict:
@@ -252,7 +260,7 @@ def get_adventure_preset(preset_id: str) -> dict:
 def normalize_adventure_preset(preset_id) -> str:
     if isinstance(preset_id, str):
         value = preset_id.strip()
-        if value in ADVENTURE_PRESET_IDS:
+        if value in ALL_ADVENTURE_PRESET_IDS:
             return value
     return DEFAULT_ADVENTURE_PRESET
 
